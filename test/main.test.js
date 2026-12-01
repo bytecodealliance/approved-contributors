@@ -246,6 +246,11 @@ const comment = (id, login, body, number = 7, extra = {}) => ({
   ...extra,
 });
 const closedPr = { number: 7, state: "closed", merged: false, closed_at: T0, user: { login: "newbie" } };
+// Number 1 matches the first PR in `pages`, so the vouch and the sweep see the
+// same PR. GitHub clears closed_at on reopen.
+const closedPr1 = { ...closedPr, number: 1 };
+const openPr1 = { ...closedPr1, state: "open", closed_at: null };
+const vouchOn1 = [comment(1, "maint", "/vouch allow", 1)];
 
 test("/vouch allow: commits to the list and reopens the PR", async () => {
   const { code, writes, listText, output } = await runAction({
@@ -273,18 +278,78 @@ test("/vouch allow: commits to the list and reopens the PR", async () => {
   assert.equal(output, "closed=[]\n");
 });
 
-test("/vouch allow keeps an open PR open in the same run", async () => {
+test("/vouch allow on a PR the maintainer reopened by hand: it stays open", async () => {
   const { writes, listText, output } = await runAction({
     pages: [["newbie"]],
     list: "alice\n",
     vouchTeam: "org/maintainers",
     team: ["maint"],
-    comments: [comment(1, "maint", "/vouch allow")],
-    pulls: { 7: { ...closedPr, state: "open", closed_at: null } },
+    comments: vouchOn1,
+    pulls: { 1: openPr1 },
   });
   assert.equal(listText, "alice\nnewbie\n");
+  // No reopen (already open) and no close.
   assert.deepEqual(writes.map(([m, u]) => [m, u]), [["PUT", "/repos/org/gov/contents/approved.txt"]]);
   assert.equal(output, "closed=[]\n");
+});
+
+test("later runs after the bot reopens: no further writes", async () => {
+  const opts = { vouchTeam: "org/maintainers", team: ["maint"], comments: vouchOn1 };
+  const first = await runAction({ ...opts, list: "alice\n", pulls: { 1: closedPr1 } });
+  assert.deepEqual(first.writes.map(([m, u]) => [m, u]), [
+    ["PUT", "/repos/org/gov/contents/approved.txt"],
+    ["PATCH", "/repos/org/proj/pulls/1"],
+  ]);
+  // The vouch is still within the lookback window.
+  const second = await runAction({
+    ...opts,
+    pages: [["newbie"]],
+    list: first.listText,
+    pulls: { 1: openPr1 },
+  });
+  assert.deepEqual(second.writes, []);
+  assert.equal(second.output, "closed=[]\n");
+});
+
+test("later runs after a manual reopen: no further writes", async () => {
+  const opts = {
+    vouchTeam: "org/maintainers",
+    team: ["maint"],
+    comments: vouchOn1,
+    pages: [["newbie"]],
+    pulls: { 1: openPr1 },
+  };
+  const first = await runAction({ ...opts, list: "alice\n" });
+  assert.deepEqual(first.writes.map(([m, u]) => [m, u]), [["PUT", "/repos/org/gov/contents/approved.txt"]]);
+  const second = await runAction({ ...opts, list: first.listText });
+  assert.deepEqual(second.writes, []);
+  assert.equal(second.output, "closed=[]\n");
+});
+
+test("manual reopen before the vouch: closed again, then reopened by the vouch", async () => {
+  const opts = { vouchTeam: "org/maintainers", team: ["maint"] };
+  // A run lands between the maintainer's reopen and their /vouch.
+  const first = await runAction({ ...opts, pages: [["newbie"]], list: "alice\n" });
+  assert.equal(first.output, "closed=[1]\n");
+  // The vouch is newer than the bot's close, so it reopens.
+  const second = await runAction({
+    ...opts,
+    list: first.listText,
+    comments: vouchOn1,
+    pulls: { 1: closedPr1 },
+  });
+  assert.deepEqual(second.writes.map(([m, u, , b]) => [m, u, b.state]), [
+    ["PUT", "/repos/org/gov/contents/approved.txt", undefined],
+    ["PATCH", "/repos/org/proj/pulls/1", "open"],
+  ]);
+  const third = await runAction({
+    ...opts,
+    pages: [["newbie"]],
+    list: second.listText,
+    comments: vouchOn1,
+    pulls: { 1: openPr1 },
+  });
+  assert.deepEqual(third.writes, []);
 });
 
 test("/vouch allow for an already-listed author: no commit", async () => {
@@ -322,6 +387,38 @@ test("PR closed after the vouch is not reopened", async () => {
     pulls: { 7: { ...closedPr, closed_at: "2026-11-16T11:00:00Z" } },
   });
   assert.deepEqual(writes, []);
+});
+
+test("merged PR is not reopened", async () => {
+  const { writes, listText } = await runAction({
+    list: "alice\n",
+    vouchTeam: "org/maintainers",
+    team: ["maint"],
+    comments: [comment(1, "maint", "/vouch allow")],
+    pulls: { 7: { ...closedPr, merged: true } },
+  });
+  assert.equal(listText, "alice\nnewbie\n");
+  assert.deepEqual(writes.map(([m, u]) => [m, u]), [["PUT", "/repos/org/gov/contents/approved.txt"]]);
+});
+
+test("reopen failure: warns and the sweep carries on", async () => {
+  const { code, audit, stdout, output } = await runAction({
+    pages: [["mallory"]],
+    list: "alice\n",
+    vouchTeam: "org/maintainers",
+    team: ["maint"],
+    comments: [comment(1, "maint", "/vouch allow")],
+    pulls: { 7: closedPr },
+    fail: ["PATCH /repos/org/proj/pulls/7"],
+  });
+  assert.equal(code, 0);
+  assert.match(stdout, /::warning::Could not reopen #7: PATCH .* 500/);
+  assert.deepEqual(audit, [
+    'commit file=org/gov:approved.txt sha=sha1 pr=https://github.com/org/proj/pull/7 message="allow newbie by maint"',
+    "comment pr=https://github.com/org/proj/pull/1 author=mallory url=https://github.com/org/proj/pull/1#issuecomment-c1",
+    "close pr=https://github.com/org/proj/pull/1 author=mallory reason=not-approved",
+  ]);
+  assert.equal(output, "closed=[1]\n");
 });
 
 test("ignored vouches: non-team, edited, unknown command, issues, non-vouch", async () => {

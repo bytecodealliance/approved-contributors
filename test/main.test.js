@@ -18,7 +18,8 @@ const b64 = (s) => Buffer.from(s).toString("base64");
 //   team:        vouch-team member logins (null: team endpoint 404s)
 //   comments:    issue comments returned by /issues/comments
 //   pulls:       PR number -> PR object for GET /pulls/:n
-//   fail:        "METHOD /path" requests that get a 500
+//   fail:        "METHOD /path" requests that always get a 500
+//   flaky:       "METHOD /path" -> number of initial requests that get a 500
 //   dryRun:      value of the dry-run input
 //   serverUrl:   GITHUB_SERVER_URL (undefined: unset)
 async function runAction({
@@ -35,6 +36,7 @@ async function runAction({
   comments = [],
   pulls = {},
   fail = [],
+  flaky = {},
   dryRun = "",
   serverUrl,
 }) {
@@ -61,7 +63,12 @@ async function runAction({
       const base = `http://127.0.0.1:${server.address().port}`;
       const url = new URL(req.url, base);
       const path = url.pathname;
-      if (fail.includes(`${req.method} ${path}`)) return res.writeHead(500).end("{}");
+      const key = `${req.method} ${path}`;
+      if (fail.includes(key)) return res.writeHead(500).end("{}");
+      if (flaky[key] > 0) {
+        flaky[key]--;
+        return res.writeHead(502).end("{}");
+      }
       const file = files[/^\/repos\/org\/gov\/contents\/(.*)$/.exec(path)?.[1]];
       if (file) {
         if (req.method === "PUT") {
@@ -753,4 +760,27 @@ test("dry run: invalid value fails", async () => {
   const { code, requests } = await runAction({ dryRun: "yes", list: "alice\n" });
   assert.equal(code, 1);
   assert.equal(requests.length, 0);
+});
+
+test("retries 5xx responses until they succeed", async () => {
+  const { code, requests, writes, output } = await runAction({
+    pages: [["mallory"]],
+    list: "alice\n",
+    flaky: { "GET /repos/org/proj/pulls": 2, "PATCH /repos/org/proj/pulls/1": 5 },
+  });
+  assert.equal(code, 0);
+  assert.equal(requests.filter((r) => r.url.startsWith("/repos/org/proj/pulls?")).length, 3);
+  assert.equal(writes.filter(([m]) => m === "PATCH").length, 6);
+  assert.equal(output, "closed=[1]\n");
+});
+
+test("gives up after 5 retries", async () => {
+  const { code, requests, stdout } = await runAction({
+    pages: [["mallory"]],
+    list: "alice\n",
+    fail: ["PATCH /repos/org/proj/pulls/1"],
+  });
+  assert.equal(code, 1);
+  assert.equal(requests.filter((r) => r.method === "PATCH").length, 6);
+  assert.match(stdout, /::error::PATCH .* 500/);
 });

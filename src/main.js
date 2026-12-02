@@ -48,8 +48,24 @@ function printAudit(ctx) {
   }
 }
 
+const RETRIES = 5;
+const RETRY_BASE_DELAY_MS = 100;
+
+// Retries 5xx responses with exponential backoff; GitHub returns these
+// transiently.
+async function fetchWithRetry(url, init) {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(url, init);
+    if (res.status < 500 || attempt === RETRIES) return res;
+    const delay = RETRY_BASE_DELAY_MS * 2 ** attempt;
+    console.log(`${init.method} ${url} returned ${res.status}; retrying in ${delay}ms.`);
+    await res.body?.cancel();
+    await new Promise((r) => setTimeout(r, delay));
+  }
+}
+
 async function github(token, url, { method = "GET", body, allow404 = false } = {}) {
-  const res = await fetch(url, {
+  const res = await fetchWithRetry(url, {
     method,
     headers: {
       Authorization: `Bearer ${token}`,

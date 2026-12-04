@@ -44,6 +44,13 @@ commenting on a pull request:
 | `/vouch allow` or just `/vouch`         | Add the PR author to the allowlist, and reopen the PR if it was closed before the comment. |
 | `/vouch revoke`                         | Remove the PR author from the allowlist. The next sweep closes their open PRs opened in the last 24 hours. |
 | `/vouch block`                          | Add the PR author to the blocklist (requires `blocklist-path`). The next sweep closes their open PRs opened in the last 24 hours with `blocked-message`. |
+| `/vouch ignore`                         | Never close this PR. The author is not added to the allowlist, and their other PRs are unaffected. Does not reopen the PR. |
+
+A team member can also admit a single PR without vouching for its author by
+reopening it by hand: the action never closes a PR that a member of
+`vouch-team` has ever reopened. This and `/vouch ignore` apply even if the
+author is blocked. A `/vouch ignore` only counts for 24 hours, like other
+vouches, but that covers the window in which the action would close the PR.
 
 Revoking means the author needs a new vouch; blocking is a stronger judgment
 that the account is unwelcome. There is no command to unblock: maintainers

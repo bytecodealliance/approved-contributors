@@ -18,6 +18,7 @@ const b64 = (s) => Buffer.from(s).toString("base64");
 //   team:        vouch-team member logins (null: team endpoint 404s)
 //   comments:    issue comments returned by /issues/comments
 //   pulls:       PR number -> PR object for GET /pulls/:n
+//   events:      PR number -> issue events for GET /issues/:n/events
 //   fail:        "METHOD /path" requests that always get a 500
 //   flaky:       "METHOD /path" -> number of initial requests that get a 500
 //   dryRun:      value of the dry-run input
@@ -35,6 +36,7 @@ async function runAction({
   team = [],
   comments = [],
   pulls = {},
+  events = {},
   fail = [],
   flaky = {},
   dryRun = "",
@@ -104,6 +106,10 @@ async function runAction({
       }
       if (path === "/repos/org/proj/issues/comments") {
         return res.writeHead(200, json).end(JSON.stringify(comments));
+      }
+      const evs = /^\/repos\/org\/proj\/issues\/(\d+)\/events$/.exec(path);
+      if (req.method === "GET" && evs) {
+        return res.writeHead(200, json).end(JSON.stringify(events[evs[1]] ?? []));
       }
       const posted = /^\/repos\/org\/proj\/issues\/(\d+)\/comments$/.exec(path);
       if (req.method === "POST" && posted) {
@@ -522,6 +528,151 @@ test("allow on two PRs by the same author: one commit, both reopened", async () 
     ["PATCH", "/repos/org/proj/pulls/8"],
   ]);
   assert.match(writes[0][3].message, /issuecomment-2$/);
+});
+
+const reopened = (login) => ({ event: "reopened", actor: { login } });
+const closedEv = (login) => ({ event: "closed", actor: { login } });
+
+test("PR reopened by a vouch-team member stays open, author not allowed", async () => {
+  const { writes, listText, output, requests } = await runAction({
+    pages: [["newbie", "mallory"]],
+    list: "alice\n",
+    vouchTeam: "org/maintainers",
+    team: ["Maint"],
+    events: { 1: [closedEv("bot"), reopened("maint")] },
+  });
+  assert.equal(listText, "alice\n");
+  assert.deepEqual(writes.map(([m, u]) => [m, u]), [
+    ["POST", "/repos/org/proj/issues/2/comments"],
+    ["PATCH", "/repos/org/proj/pulls/2"],
+  ]);
+  assert.equal(output, "closed=[2]\n");
+  assert.equal(requests.find((r) => r.url.includes("/issues/1/events")).auth, "Bearer pr-tok");
+});
+
+test("PR reopened by a non-member is closed", async () => {
+  const { output } = await runAction({
+    pages: [["newbie"]],
+    list: "alice\n",
+    vouchTeam: "org/maintainers",
+    team: ["maint"],
+    events: { 1: [closedEv("bot"), reopened("newbie")] },
+  });
+  assert.equal(output, "closed=[1]\n");
+});
+
+test("any past team reopen counts, even if the author reopened since", async () => {
+  const { output } = await runAction({
+    pages: [["newbie"]],
+    list: "alice\n",
+    vouchTeam: "org/maintainers",
+    team: ["maint"],
+    events: { 1: [reopened("maint"), closedEv("newbie"), reopened("newbie")] },
+  });
+  assert.equal(output, "closed=[]\n");
+});
+
+test("/vouch ignore: PR stays open, author not allowed, other PRs closed", async () => {
+  const { writes, listText, output, requests } = await runAction({
+    pages: [["newbie", "newbie"]],
+    list: "alice\n",
+    vouchTeam: "org/maintainers",
+    team: ["maint"],
+    comments: [comment(1, "maint", "/vouch ignore\nsmall typo fix", 1)],
+  });
+  assert.equal(listText, "alice\n");
+  assert.deepEqual(writes.map(([m, u]) => [m, u]), [
+    ["POST", "/repos/org/proj/issues/2/comments"],
+    ["PATCH", "/repos/org/proj/pulls/2"],
+  ]);
+  assert.equal(output, "closed=[2]\n");
+  // Neither the PR nor its history needs fetching.
+  assert.ok(!requests.some((r) => /\/pulls\/1$|\/issues\/1\/events/.test(r.url)));
+});
+
+test("/vouch ignore: does not reopen a closed PR", async () => {
+  const { writes } = await runAction({
+    list: "alice\n",
+    vouchTeam: "org/maintainers",
+    team: ["maint"],
+    comments: [comment(1, "maint", "/vouch ignore")],
+    pulls: { 7: closedPr },
+  });
+  assert.deepEqual(writes, []);
+});
+
+test("/vouch ignore: blocked author's PR stays open", async () => {
+  const { output } = await runAction({
+    pages: [["spammer"]],
+    list: "alice\n",
+    block: "spammer\n",
+    vouchTeam: "org/maintainers",
+    team: ["maint"],
+    comments: [comment(1, "maint", "/vouch ignore", 1)],
+  });
+  assert.equal(output, "closed=[]\n");
+});
+
+test("/vouch ignore: ignored from non-members and when edited", async () => {
+  const { output } = await runAction({
+    pages: [["newbie", "newbie"]],
+    list: "alice\n",
+    vouchTeam: "org/maintainers",
+    team: ["maint"],
+    comments: [
+      comment(1, "newbie", "/vouch ignore", 1),
+      comment(2, "maint", "/vouch ignore", 2, { updated_at: "2026-11-16T10:06:00Z" }),
+    ],
+  });
+  assert.equal(output, "closed=[1,2]\n");
+});
+
+test("/vouch ignore: later allow on another PR still works", async () => {
+  const { writes, listText } = await runAction({
+    list: "alice\n",
+    vouchTeam: "org/maintainers",
+    team: ["maint"],
+    comments: [timed(1, "maint", "/vouch ignore", 5, 8), timed(2, "maint", "/vouch allow", 6, 7)],
+    pulls: { 7: closedPr },
+  });
+  assert.equal(listText, "alice\nnewbie\n");
+  assert.deepEqual(writes.map(([m, u]) => [m, u]), [
+    ["PUT", "/repos/org/gov/contents/approved.txt"],
+    ["PATCH", "/repos/org/proj/pulls/7"],
+  ]);
+});
+
+test("team reopen is ignored without vouch-team; events not read", async () => {
+  const { output, requests } = await runAction({
+    pages: [["newbie"]],
+    list: "alice\n",
+    events: { 1: [reopened("maint")] },
+  });
+  assert.equal(output, "closed=[1]\n");
+  assert.ok(!requests.some((r) => r.url.includes("/events")));
+});
+
+test("team reopen exempts a blocked author's PR too", async () => {
+  const { output, writes } = await runAction({
+    pages: [["spammer"]],
+    list: "alice\n",
+    block: "spammer\n",
+    vouchTeam: "org/maintainers",
+    team: ["maint"],
+    events: { 1: [reopened("maint")] },
+  });
+  assert.deepEqual(writes, []);
+  assert.equal(output, "closed=[]\n");
+});
+
+test("approved authors skip the events lookup", async () => {
+  const { requests } = await runAction({
+    pages: [["alice"]],
+    list: "alice\n",
+    vouchTeam: "org/maintainers",
+    team: ["maint"],
+  });
+  assert.ok(!requests.some((r) => r.url.includes("/events")));
 });
 
 test("unreadable vouch team: fails without closing", async () => {

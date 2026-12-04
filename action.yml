@@ -40,7 +40,9 @@ inputs:
       and reopen it,
       "/vouch revoke" to remove its author from the allowlist, or
       "/vouch block" to add its author to the blocklist (requires
-      blocklist-path). Vouching is disabled when empty.
+      blocklist-path), or "/vouch ignore" to never close that pull request.
+      A pull request a team member has ever reopened is never closed either.
+      Vouching is disabled when empty.
     required: false
     default: ""
   message:

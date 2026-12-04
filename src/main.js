@@ -161,13 +161,7 @@ async function reopen(ctx, number, via) {
   }
 }
 
-// Acts on recent /vouch comments by vouch-team members. Between "allow" and
-// "revoke", only each PR author's latest vouch counts, so re-reading the same
-// comments every run is idempotent. "allow" adds the author to the allowlist
-// and reopens PRs closed before the vouch; "revoke" removes them. "block"
-// adds the author to the blocklist, which overrides any allow; only a manual
-// edit of the blocklist undoes it.
-async function processVouches(ctx, allow, block) {
+async function readTeam(ctx) {
   const [org, slug] = parsePair(ctx.vouchTeam, "vouch-team");
   const members = await paginate(
     ctx.permsToken,
@@ -180,8 +174,24 @@ async function processVouches(ctx, allow, block) {
         "permissions-token has organization Members: read permission",
     );
   }
-  const team = new Set(members.map((m) => m.login.toLowerCase()));
+  return new Set(members.map((m) => m.login.toLowerCase()));
+}
 
+// The first vouch-team member to have reopened the PR, or undefined.
+async function teamReopener(ctx, team, number) {
+  const events = await paginate(ctx.token, `${ctx.repoUrl}/issues/${number}/events?per_page=100`);
+  return events.find((e) => e.event === "reopened" && team.has(e.actor?.login?.toLowerCase()))
+    ?.actor.login;
+}
+
+// Acts on recent /vouch comments by vouch-team members. Between "allow" and
+// "revoke", only each PR author's latest vouch counts, so re-reading the same
+// comments every run is idempotent. "allow" adds the author to the allowlist
+// and reopens PRs closed before the vouch; "revoke" removes them. "block"
+// adds the author to the blocklist, which overrides any allow; only a manual
+// edit of the blocklist undoes it. "ignore" applies to its PR only, not the
+// author; returns the numbers of ignored PRs.
+async function processVouches(ctx, team, allow, block) {
   const since = new Date(Date.now() - VOUCH_LOOKBACK_MS).toISOString();
   const comments = await paginate(
     ctx.token,
@@ -189,6 +199,7 @@ async function processVouches(ctx, allow, block) {
   );
   comments.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id - b.id);
 
+  const ignored = new Set();
   const pulls = new Map();
   // Lowercased author -> { last, allows, block }. `allows` holds the allow
   // vouches since the author's most recent revoke; `block` is the latest block.
@@ -208,12 +219,16 @@ async function processVouches(ctx, allow, block) {
       console.log(`Ignoring ${c.html_url}: edited comments are not trusted.`);
       continue;
     }
-    if (!["allow", "revoke", "block"].includes(command)) {
+    if (!["allow", "revoke", "block", "ignore"].includes(command)) {
       console.log(`Ignoring ${c.html_url}: unknown command "/vouch ${command}".`);
       continue;
     }
     if (command === "block" && !block) {
       console.log(`Ignoring ${c.html_url}: "/vouch block" requires blocklist-path.`);
+      continue;
+    }
+    if (command === "ignore") {
+      ignored.add(Number(number));
       continue;
     }
 
@@ -282,10 +297,13 @@ async function processVouches(ctx, allow, block) {
       }
     }
   }
+  return ignored;
 }
 
-// Write access exempts an author from both lists.
-async function closeUnapproved(ctx, allow, block) {
+// Write access exempts an author from both lists. PRs the vouch team ignored
+// or ever reopened are left alone, so the team can admit a single PR without
+// allowing its author.
+async function closeUnapproved(ctx, team, ignored, allow, block) {
   const writers = new Map();
   const closed = [];
   const cutoff = Date.now() - CLOSE_MAX_AGE_MS;
@@ -303,8 +321,19 @@ async function closeUnapproved(ctx, allow, block) {
     const author = pr.user.login;
     const blocked = block !== null && isApproved(block.logins, author);
     if (!blocked && isApproved(allow.logins, author)) continue;
+    if (ignored.has(pr.number)) {
+      console.log(`Leaving #${pr.number} open: /vouch ignore.`);
+      continue;
+    }
     if (!writers.has(author)) writers.set(author, await hasWriteAccess(ctx, author));
     if (writers.get(author)) continue;
+    if (team) {
+      const reopener = await teamReopener(ctx, team, pr.number);
+      if (reopener) {
+        console.log(`Leaving #${pr.number} open: reopened by ${reopener} of ${ctx.vouchTeam}.`);
+        continue;
+      }
+    }
     console.log(
       `${ctx.dryRun ? "Would close" : "Closing"} #${pr.number}: ` +
         `${author} is ${blocked ? "blocked" : "not an approved contributor"}.`,
@@ -375,9 +404,10 @@ async function sweep(ctx) {
   }
   // Unlike the allowlist, an empty blocklist is normal, but it must exist.
   const block = ctx.blockPath ? await readList(ctx, ctx.blockPath) : null;
-  if (ctx.vouchTeam) await processVouches(ctx, allow, block);
+  const team = ctx.vouchTeam ? await readTeam(ctx) : null;
+  const ignored = team ? await processVouches(ctx, team, allow, block) : new Set();
 
-  const closed = await closeUnapproved(ctx, allow, block);
+  const closed = await closeUnapproved(ctx, team, ignored, allow, block);
   if (!ctx.dryRun) {
     console.log(closed.length ? `Closed ${closed.length} pull request(s).` : "Nothing to close.");
   }

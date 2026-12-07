@@ -1,5 +1,5 @@
 name: Approved Contributors
-description: Close open pull requests whose authors lack write access and are not on an approved contributors list.
+description: Close pull requests whose authors lack write access and are not on an approved contributors list.
 branding:
   icon: shield
   color: blue
@@ -40,11 +40,17 @@ inputs:
       and reopen it,
       "/vouch revoke" to remove its author from the allowlist, or
       "/vouch block" to add its author to the blocklist (requires
-      blocklist-path), or "/vouch ignore" to never close that pull request.
-      A pull request a team member has ever reopened is never closed either.
-      Vouching is disabled when empty.
+      blocklist-path), or "/vouch ignore" to label that pull request with
+      ignore-label so it is never closed. A pull request a team member has
+      ever reopened is never closed either. Vouching is disabled when empty.
     required: false
     default: ""
+  ignore-label:
+    description: >
+      Label "/vouch ignore" adds. Pull requests carrying it are never closed,
+      if a vouch-team member added it or commented "/vouch ignore".
+    required: false
+    default: vouch-ignore
   message:
     description: >
       Comment posted on each pull request before closing it. "{author}" is
@@ -60,9 +66,9 @@ inputs:
     default: ""
   token:
     description: >
-      Token used to list, comment on, and close pull requests, and to read
-      collaborator permissions. Needs contents, pull-requests, and issues
-      write access.
+      Token used to comment on, label, close, and reopen pull requests, and
+      to read collaborator permissions. Needs contents, pull-requests, and
+      issues write access.
     required: false
     default: ${{ github.token }}
 

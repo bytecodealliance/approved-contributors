@@ -11,15 +11,13 @@ inputs:
   permissions-ref:
     description: >
       Branch, tag, or SHA of permissions-repo to read. Defaults to its default
-      branch. Must be a branch (or empty) when vouch-team is set.
+      branch. Must be a branch (or empty) for /vouch commands to work.
     required: false
     default: ""
   permissions-token:
     description: >
-      Token that can read permissions-repo. Defaults to the `token` input;
-      needed when the lists are in a different private repository. When
-      vouch-team is set, it must also be able to write permissions-repo
-      contents and read the team's organization members.
+      Token that can read and write permissions-repo contents. Defaults to
+      the `token` input; needed when the lists are in a different repository.
     required: false
     default: ""
   allowlist-path:
@@ -33,22 +31,10 @@ inputs:
       The blocklist is disabled when empty.
     required: false
     default: ""
-  vouch-team:
-    description: >
-      Team (org/team-slug) whose members can comment on a pull request with
-      "/vouch allow" (or just "/vouch") to add its author to the allowlist
-      and reopen it,
-      "/vouch revoke" to remove its author from the allowlist, or
-      "/vouch block" to add its author to the blocklist (requires
-      blocklist-path), or "/vouch ignore" to label that pull request with
-      ignore-label so it is never closed. A pull request a team member has
-      ever reopened is never closed either. Vouching is disabled when empty.
-    required: false
-    default: ""
   ignore-label:
     description: >
       Label "/vouch ignore" adds. Pull requests carrying it are never closed,
-      if a vouch-team member added it or commented "/vouch ignore".
+      if a user with write access added it or commented "/vouch ignore".
     required: false
     default: vouch-ignore
   message:

@@ -90,16 +90,21 @@ async function paginate(token, url, opts) {
 }
 
 // Effective permission, including team, org base, and enterprise grants.
-// 404 means the user has no access to the repository.
+// 404 means the user has no access to the repository. Cached per login, as
+// issue events can name the same actors many times.
 async function hasWriteAccess(ctx, login) {
-  const res = await github(
-    ctx.token,
-    `${ctx.repoUrl}/collaborators/${encodeURIComponent(login)}/permission`,
-    { allow404: true },
-  );
-  if (!res) return false;
-  const { permission } = await res.json();
-  return permission === "admin" || permission === "write";
+  if (!login) return false;
+  const key = login.toLowerCase();
+  if (!ctx.writers.has(key)) {
+    const res = await github(
+      ctx.token,
+      `${ctx.repoUrl}/collaborators/${encodeURIComponent(login)}/permission`,
+      { allow404: true },
+    );
+    const permission = res && (await res.json()).permission;
+    ctx.writers.set(key, permission === "admin" || permission === "write");
+  }
+  return ctx.writers.get(key);
 }
 
 async function readList(ctx, path) {
@@ -152,71 +157,57 @@ async function updateList(ctx, list, edit, message, pr) {
   }
 }
 
-async function readTeam(ctx) {
-  const [org, slug] = parsePair(ctx.vouchTeam, "vouch-team");
-  const members = await paginate(
-    ctx.permsToken,
-    `${ctx.apiUrl}/orgs/${org}/teams/${slug}/members?per_page=100`,
-    { allow404: true },
-  );
-  if (!members) {
-    throw new Error(
-      `Cannot read team ${ctx.vouchTeam}: check that it exists and that ` +
-        "permissions-token has organization Members: read permission",
-    );
-  }
-  return new Set(members.map((m) => m.login.toLowerCase()));
-}
-
-function vouchError(ctx, c, command) {
-  if (!ctx.team.has(c.user.login.toLowerCase())) return `${c.user.login} is not in ${ctx.vouchTeam}`;
+async function vouchError(ctx, c, command) {
   // Anyone with write access can edit others' comments.
   if (c.updated_at !== c.created_at) return "edited comments are not trusted";
   if (!["allow", "revoke", "block", "ignore"].includes(command)) {
     return `unknown command "/vouch ${command}"`;
   }
-  if (command === "block" && !ctx.block) return `"/vouch block" requires blocklist-path`;
+  if (command === "block" && !ctx.blockPath) return `"/vouch block" requires blocklist-path`;
+  if (!(await hasWriteAccess(ctx, c.user.login))) return `${c.user.login} does not have write access`;
   return null;
 }
 
-// Why the vouch team exempts this PR, or null: a member reopened it, or it
-// carries ignore-label and a member added it or commented `/vouch ignore`.
-// `reopenedBy` is the sender of a reopened event, which the events API may
-// not list yet.
-async function teamExemption(ctx, pr, reopenedBy) {
-  if (reopenedBy && ctx.team.has(reopenedBy.toLowerCase())) {
-    return `reopened by ${reopenedBy} of ${ctx.vouchTeam}`;
-  }
+// Why a writer exempts this PR, or null: one reopened it, or it carries
+// ignore-label and one added it or commented `/vouch ignore`. `reopenedBy` is
+// the sender of a reopened event, which the events API may not list yet.
+async function exemption(ctx, pr, reopenedBy) {
+  if (await hasWriteAccess(ctx, reopenedBy)) return `reopened by ${reopenedBy}`;
   const events = await paginate(ctx.token, `${ctx.repoUrl}/issues/${pr.number}/events?per_page=100`);
-  const byTeam = (e) => ctx.team.has(e.actor?.login?.toLowerCase());
-  const reopener = events.find((e) => e.event === "reopened" && byTeam(e));
-  if (reopener) return `reopened by ${reopener.actor.login} of ${ctx.vouchTeam}`;
+  for (const e of events) {
+    if (e.event === "reopened" && (await hasWriteAccess(ctx, e.actor?.login))) {
+      return `reopened by ${e.actor.login}`;
+    }
+  }
 
   if (!pr.labels?.some((l) => l.name === ctx.ignoreLabel)) return null;
-  const labeler = events.find((e) => e.event === "labeled" && e.label?.name === ctx.ignoreLabel && byTeam(e));
-  if (labeler) return `labeled ${ctx.ignoreLabel} by ${labeler.actor.login} of ${ctx.vouchTeam}`;
+  for (const e of events) {
+    if (e.event === "labeled" && e.label?.name === ctx.ignoreLabel && (await hasWriteAccess(ctx, e.actor?.login))) {
+      return `labeled ${ctx.ignoreLabel} by ${e.actor.login}`;
+    }
+  }
   const comments = await paginate(ctx.token, `${ctx.repoUrl}/issues/${pr.number}/comments?per_page=100`);
-  const vouch = comments.find((c) => {
+  for (const c of comments) {
     const command = parseVouch(c.body ?? "");
-    return command === "ignore" && vouchError(ctx, c, command) === null;
-  });
-  return vouch ? `/vouch ignore by ${vouch.user.login}` : null;
+    if (command === "ignore" && (await vouchError(ctx, c, command)) === null) {
+      return `/vouch ignore by ${c.user.login}`;
+    }
+  }
+  return null;
 }
 
 // Closes `pr` if it is open and its author is blocked, or neither listed nor
-// a writer. Write access and team exemptions override the blocklist.
+// a writer. Write access and writer exemptions override the blocklist.
 async function enforce(ctx, pr, reopenedBy) {
   const author = pr.user.login;
   if (pr.state !== "open") return;
   const blocked = ctx.block !== null && isApproved(ctx.block.logins, author);
   if (!blocked && isApproved(ctx.allow.logins, author)) return;
   if (await hasWriteAccess(ctx, author)) return;
-  if (ctx.team) {
-    const exemption = await teamExemption(ctx, pr, reopenedBy);
-    if (exemption) {
-      console.log(`Leaving #${pr.number} open: ${exemption}.`);
-      return;
-    }
+  const why = await exemption(ctx, pr, reopenedBy);
+  if (why) {
+    console.log(`Leaving #${pr.number} open: ${why}.`);
+    return;
   }
   console.log(
     `${ctx.dryRun ? "Would close" : "Closing"} #${pr.number}: ` +
@@ -254,7 +245,6 @@ async function loadLists(ctx) {
   }
   // Unlike the allowlist, an empty blocklist is normal, but it must exist.
   ctx.block = ctx.blockPath ? await readList(ctx, ctx.blockPath) : null;
-  ctx.team = ctx.vouchTeam ? await readTeam(ctx) : null;
 }
 
 async function onPullRequest(ctx, number, reopenedBy) {
@@ -272,13 +262,12 @@ async function onComment(ctx, commentId) {
   const c = await res.json();
   const command = parseVouch(c.body ?? "");
   if (command === null) return console.log("Not a /vouch comment.");
-  if (!ctx.vouchTeam) return console.log("Ignoring /vouch: vouch-team is not set.");
   const number = /\/pull\/(\d+)#/.exec(c.html_url)?.[1];
   if (!number) return console.log(`Ignoring ${c.html_url}: not a pull request.`);
+  const error = await vouchError(ctx, c, command);
+  if (error) return console.log(`Ignoring ${c.html_url}: ${error}.`);
 
   await loadLists(ctx);
-  const error = vouchError(ctx, c, command);
-  if (error) return console.log(`Ignoring ${c.html_url}: ${error}.`);
 
   const pr = await getPull(ctx, number);
   const author = pr.user.login;
@@ -391,8 +380,8 @@ async function run() {
     permsToken: input("permissions-token") || token,
     allowPath: input("allowlist-path", { required: true }),
     blockPath: input("blocklist-path"),
-    vouchTeam: input("vouch-team"),
     ignoreLabel: input("ignore-label") || "vouch-ignore",
+    writers: new Map(),
     audit: [],
     closed: [],
   };

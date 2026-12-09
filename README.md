@@ -35,8 +35,8 @@ checkout step to this workflow.
 
 ## Vouching
 
-When `vouch-team` is set, members of that team can manage the lists by
-commenting on a pull request:
+Anyone with write (or admin, or maintain) access to the repository can
+manage the lists by commenting on a pull request:
 
 | Comment                                 | Effect |
 |-----------------------------------------|--------|
@@ -45,12 +45,14 @@ commenting on a pull request:
 | `/vouch block`                          | Add the PR author to the blocklist (requires `blocklist-path`), and close this PR with `blocked-message` if it is open. Their other open PRs are not affected. |
 | `/vouch ignore`                         | Add `ignore-label` (default `vouch-ignore`) to the PR. The action never closes a PR carrying that label. The author is not added to the allowlist, and their other PRs are unaffected. Does not reopen the PR. |
 
-A team member can also admit a single PR without vouching for its author by
-reopening it by hand: the action never closes a PR that a member of
-`vouch-team` has ever reopened. This and the ignore label apply even if the
-author is blocked. The label only counts if a team member added it, or if a
-team member's `/vouch ignore` comment is on the PR, so that labels from
-triagers without team membership don't exempt a PR.
+A writer can also admit a single PR without vouching for its author by
+reopening it by hand: the action never closes a PR that a writer has ever
+reopened. This and the ignore label apply even if the author is blocked. The
+label only counts if a writer added it, or if a writer's `/vouch ignore`
+comment is on the PR, so that labels from triagers don't exempt a PR.
+
+Several repositories can share one set of lists, so a writer to any of them
+can allow or block an author for all of them.
 
 Revoking means the author needs a new vouch; blocking is a stronger judgment
 that the account is unwelcome. There is no command to unblock: maintainers
@@ -65,7 +67,7 @@ body `Via: <comment link>`. Maintainers will usually be vouching on PRs the
 action already closed; that's expected.
 
 - Only comments that start with `/vouch` are considered. Comments from people
-  outside the team, and unknown subcommands, are ignored.
+  without write access, and unknown subcommands, are ignored.
 - Edits to comments are ignored, because anyone with write access can edit
   someone else's comment. Only a new comment counts.
 - Runs are not serialized. If another run commits to a list at the same
@@ -98,10 +100,9 @@ into `.github/workflows/`. If your organization restricts
 |---------------------|----------|-------------|
 | `permissions-repo`  | yes      | `owner/name` of the repository holding the lists. |
 | `permissions-ref`   | no       | Branch, tag, or SHA to read. Defaults to the default branch. |
-| `permissions-token` | no       | Token for `permissions-repo` and `vouch-team`. Defaults to `token`. |
+| `permissions-token` | no       | Token for `permissions-repo`. Defaults to `token`. |
 | `allowlist-path`    | yes      | Path to the allowlist within `permissions-repo`. |
 | `blocklist-path`    | no       | Path to the blocklist within `permissions-repo`. The blocklist is off when empty. |
-| `vouch-team`        | no       | `org/team-slug` whose members can `/vouch`. Vouching is off when empty. |
 | `ignore-label`      | no       | Label added by `/vouch ignore`. Defaults to `vouch-ignore`. |
 | `message`           | yes      | Comment posted before closing. `{author}` is replaced with the PR author's login. Hard-wrapped lines in a paragraph are joined, so wrap freely and separate paragraphs with a blank line. |
 | `blocked-message`   | if `blocklist-path` | Comment posted before closing a blocked author's PR. `{author}` is substituted as in `message`. |
@@ -140,19 +141,17 @@ The workflow needs:
 
 - `contents: write`: GitHub only lets tokens with push access read
   collaborator permissions, which the action uses to let authors with write
-  access through. The action never pushes to this repository.
+  access through and to decide who can `/vouch`. The action never pushes to
+  this repository.
 - `pull-requests: write` and `issues: write`: to close and reopen PRs, and
   to post the closing comment and add the ignore label (both through the
   issues API).
 
-`github.token` can only read the current repository and can never read
-organization teams. Pass a GitHub App installation token or a fine-grained
-personal access token (owned by the organization) as `permissions-token` when:
-
-- the lists are in a different private repository: repository
-  `Contents: read` on `permissions-repo`;
-- `vouch-team` is set: repository `Contents: read and write` on
-  `permissions-repo`, and organization `Members: read`.
+`github.token` can only write to the current repository. When the lists are
+in a different repository, pass a GitHub App installation token or a
+fine-grained personal access token (owned by the organization) with
+repository `Contents: read and write` on `permissions-repo` as
+`permissions-token`.
 
 ## Demo
 
@@ -161,7 +160,7 @@ A user sees:
 ![A github PR where an unknown contributor opens a PR, the bot closes it, a
 maintainer /vouch allows it, and the bot re-opens it](./public.png)
 
-A member of the vouch-team sees:
+A maintainer sees:
 
 ![The above PR, with a commit to the contributor-permissions repo mentioned in
 the stream](./maintainer.png)

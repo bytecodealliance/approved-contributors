@@ -47,7 +47,6 @@ const commented = (id) => ({ name: "issue_comment", payload: { action: "created"
 //   block:       blocklist text (undefined: blocklist-path unset)
 //   pulls:       PR number -> PR object for GET /pulls/:n
 //   permissions: login -> repo permission (absent: 404)
-//   team:        vouch-team member logins (null: team endpoint 404s)
 //   comments:    comment id -> comment for GET /issues/comments/:id; also
 //                served per PR for GET /issues/:n/comments
 //   events:      PR number -> issue events for GET /issues/:n/events
@@ -63,8 +62,6 @@ async function runAction({
   blockedMessage = "Blocked @{author}",
   permissionsToken = "list-tok",
   permissions = {},
-  vouchTeam = "",
-  team = [],
   comments = [],
   pulls = {},
   events = {},
@@ -122,10 +119,6 @@ async function runAction({
         if (!(login in permissions)) return res.writeHead(404).end("{}");
         return res.writeHead(200, json).end(JSON.stringify({ permission: permissions[login] }));
       }
-      if (path === "/orgs/org/teams/maintainers/members") {
-        if (!team) return res.writeHead(404).end("{}");
-        return res.writeHead(200, json).end(JSON.stringify(team.map((login) => ({ login }))));
-      }
       const one = /^\/repos\/org\/proj\/issues\/comments\/(\d+)$/.exec(path);
       if (one) {
         if (!byId[one[1]]) return res.writeHead(404).end("{}");
@@ -167,7 +160,6 @@ async function runAction({
     "INPUT_PERMISSIONS-TOKEN": permissionsToken ?? "",
     "INPUT_ALLOWLIST-PATH": "approved.txt",
     "INPUT_BLOCKLIST-PATH": block === undefined ? "" : "blocked.txt",
-    "INPUT_VOUCH-TEAM": vouchTeam,
     INPUT_MESSAGE: "Sorry @{author}",
     "INPUT_BLOCKED-MESSAGE": blockedMessage,
     INPUT_TOKEN: "pr-tok",
@@ -203,7 +195,7 @@ const closes = (n) => [
   ["POST", `/repos/org/proj/issues/${n}/comments`],
   ["PATCH", `/repos/org/proj/pulls/${n}`],
 ];
-const team = { vouchTeam: "org/maintainers", team: ["Maint"] };
+const writer = { permissions: { maint: "write" } };
 
 // pull_request_target
 
@@ -307,52 +299,73 @@ test("reopened by the unapproved author: closed again", async () => {
     event: reopened(1, "mallory"),
     pulls: { 1: pr(1, "mallory") },
     list: "alice\n",
-    ...team,
+    ...writer,
   });
   assert.deepEqual(short(writes), closes(1));
 });
 
-test("reopened by a vouch-team member: stays open, from the payload sender", async () => {
+test("reopened by a writer: stays open, from the payload sender", async () => {
   const { writes, requests, stdout } = await runAction({
     event: reopened(1, "maint"),
     pulls: { 1: pr(1, "newbie") },
     list: "alice\n",
-    ...team,
+    ...writer,
   });
   assert.deepEqual(writes, []);
-  assert.match(stdout, /Leaving #1 open: reopened by maint of org\/maintainers/);
+  assert.match(stdout, /Leaving #1 open: reopened by maint\./);
   assert.ok(!requests.some((r) => r.url.includes("/events")));
 });
 
-test("any past team reopen counts, even if the author reopened since", async () => {
+test("any past writer reopen counts, even if the author reopened since", async () => {
   const { writes } = await runAction({
     event: reopened(1, "newbie"),
     pulls: { 1: pr(1, "newbie") },
     list: "alice\n",
-    ...team,
+    ...writer,
     events: { 1: [{ event: "reopened", actor: { login: "maint" } }] },
   });
   assert.deepEqual(writes, []);
 });
 
-test("team reopen is ignored without vouch-team; events not read", async () => {
-  const { writes, requests } = await runAction({
-    event: reopened(1, "maint"),
+test("reopens by users without write access don't count", async () => {
+  const { writes } = await runAction({
+    event: reopened(1, "triager"),
     pulls: { 1: pr(1, "newbie") },
     list: "alice\n",
-    events: { 1: [{ event: "reopened", actor: { login: "maint" } }] },
+    permissions: { triager: "read" },
+    events: { 1: [{ event: "reopened", actor: { login: "outsider" } }] },
   });
   assert.deepEqual(short(writes), closes(1));
-  assert.ok(!requests.some((r) => r.url.includes("/events")));
 });
 
-test("ignore label added by a team member: left alone, even if blocked", async () => {
+test("write access is looked up once per login", async () => {
+  const { writes, requests } = await runAction({
+    event: reopened(1, "newbie"),
+    pulls: { 1: pr(1, "newbie", { labels: [{ name: "vouch-ignore" }] }) },
+    list: "alice\n",
+    events: {
+      1: [
+        { event: "reopened", actor: { login: "newbie" } },
+        { event: "reopened", actor: { login: "Newbie" } },
+        { event: "labeled", label: { name: "vouch-ignore" }, actor: { login: "newbie" } },
+      ],
+    },
+    comments: [comment(1, "newbie", "/vouch ignore", 1)],
+  });
+  assert.deepEqual(short(writes), closes(1));
+  assert.deepEqual(
+    requests.filter((r) => r.url.includes("/collaborators/")).map((r) => r.url),
+    ["/repos/org/proj/collaborators/newbie/permission"],
+  );
+});
+
+test("ignore label added by a writer: left alone, even if blocked", async () => {
   const { writes, stdout } = await runAction({
     event: reopened(1, "eve"),
     pulls: { 1: pr(1, "eve", { labels: [{ name: "vouch-ignore" }] }) },
     list: "alice\n",
     block: "eve\n",
-    ...team,
+    ...writer,
     events: { 1: [{ event: "labeled", label: { name: "vouch-ignore" }, actor: { login: "maint" } }] },
   });
   assert.deepEqual(writes, []);
@@ -364,8 +377,8 @@ test("ignore label honored via a /vouch ignore comment", async () => {
     event: reopened(1, "newbie"),
     pulls: { 1: pr(1, "newbie", { labels: [{ name: "vouch-ignore" }] }) },
     list: "alice\n",
-    ...team,
-    // The label was added by the bot's token, not a team member.
+    ...writer,
+    // The label was added by the bot's token, which has no write access.
     events: { 1: [{ event: "labeled", label: { name: "vouch-ignore" }, actor: { login: "github-actions[bot]" } }] },
     comments: [comment(1, "maint", "/vouch ignore", 1)],
   });
@@ -373,12 +386,12 @@ test("ignore label honored via a /vouch ignore comment", async () => {
   assert.match(stdout, /Leaving #1 open: \/vouch ignore by maint/);
 });
 
-test("ignore label from someone outside the team does not count", async () => {
+test("ignore label from someone without write access does not count", async () => {
   const { writes } = await runAction({
     event: reopened(1, "newbie"),
     pulls: { 1: pr(1, "newbie", { labels: [{ name: "vouch-ignore" }] }) },
     list: "alice\n",
-    ...team,
+    permissions: { maint: "write", triager: "read" },
     events: { 1: [{ event: "labeled", label: { name: "vouch-ignore" }, actor: { login: "triager" } }] },
     comments: [
       comment(1, "mallory", "/vouch ignore", 1),
@@ -394,23 +407,10 @@ test("custom ignore-label", async () => {
     pulls: { 1: pr(1, "newbie", { labels: [{ name: "ok" }] }) },
     list: "alice\n",
     ignoreLabel: "ok",
-    ...team,
+    ...writer,
     events: { 1: [{ event: "labeled", label: { name: "ok" }, actor: { login: "maint" } }] },
   });
   assert.deepEqual(writes, []);
-});
-
-test("unreadable vouch team: fails without closing", async () => {
-  const { code, writes, stdout } = await runAction({
-    event: opened(1),
-    pulls: { 1: pr(1, "mallory") },
-    list: "alice\n",
-    vouchTeam: "org/maintainers",
-    team: null,
-  });
-  assert.equal(code, 1);
-  assert.deepEqual(writes, []);
-  assert.match(stdout, /Cannot read team org\/maintainers/);
 });
 
 // Blocklist
@@ -475,7 +475,7 @@ test("/vouch allow: commits to the list and reopens the PR", async () => {
   const { code, writes, listText, output } = await runAction({
     event: commented(1),
     list: "alice\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch allow")],
     pulls: { 7: closed(7, "newbie") },
   });
@@ -501,7 +501,7 @@ test("/vouch allow on an open PR: commit only", async () => {
   const { writes } = await runAction({
     event: commented(1),
     list: "alice\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch")],
     pulls: { 7: pr(7, "newbie") },
   });
@@ -512,7 +512,7 @@ test("/vouch allow for an already-listed author: no commit, still reopens", asyn
   const { writes } = await runAction({
     event: commented(1),
     list: "alice\nNewbie\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch allow")],
     pulls: { 7: closed(7, "newbie") },
   });
@@ -523,7 +523,7 @@ test("merged PR is not reopened", async () => {
   const { writes, listText } = await runAction({
     event: commented(1),
     list: "alice\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch allow")],
     pulls: { 7: closed(7, "newbie", { merged: true }) },
   });
@@ -535,7 +535,7 @@ test("reopen failure: warns and succeeds", async () => {
   const { code, stdout } = await runAction({
     event: commented(1),
     list: "alice\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch allow")],
     pulls: { 7: closed(7, "newbie") },
     fail: ["PATCH /repos/org/proj/pulls/7"],
@@ -548,7 +548,7 @@ test("list commit conflict: re-reads and retries", async () => {
   const { code, listText, writes } = await runAction({
     event: commented(1),
     list: "alice\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch allow")],
     pulls: { 7: pr(7, "newbie") },
     conflicts: 1,
@@ -562,7 +562,7 @@ test("list commit conflict: gives up after 3 attempts", async () => {
   const { code, stdout } = await runAction({
     event: commented(1),
     list: "alice\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch allow")],
     pulls: { 7: pr(7, "newbie") },
     conflicts: 3,
@@ -571,7 +571,7 @@ test("list commit conflict: gives up after 3 attempts", async () => {
   assert.match(stdout, /::error::PUT .* 409/);
 });
 
-test("ignored comments: non-team, edited, unknown command, issues, non-vouch", async () => {
+test("ignored comments: non-writer, edited, unknown command, issues, non-vouch", async () => {
   for (const c of [
     comment(1, "mallory", "/vouch allow"),
     comment(1, "maint", "/vouch allow", 7, { updated_at: "2026-11-16T10:06:00Z" }),
@@ -583,7 +583,7 @@ test("ignored comments: non-team, edited, unknown command, issues, non-vouch", a
     const { code, writes, requests } = await runAction({
       event: commented(1),
       list: "alice\n",
-      ...team,
+      ...writer,
       comments: [c],
       pulls: { 7: closed(7, "newbie") },
     });
@@ -597,23 +597,34 @@ test("non-vouch comments don't read the lists", async () => {
   const { requests } = await runAction({
     event: commented(1),
     list: "alice\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "someone", "looks good")],
   });
   assert.deepEqual(requests.map((r) => r.url), ["/repos/org/proj/issues/comments/1"]);
 });
 
-test("no vouch-team: /vouch is ignored", async () => {
-  const { requests } = await runAction({
-    event: commented(1),
-    list: "alice\n",
-    comments: [comment(1, "maint", "/vouch allow")],
-  });
-  assert.equal(requests.length, 1);
+test("/vouch from users without write access: ignored before reading the lists", async () => {
+  for (const perm of ["read", "triage", undefined]) {
+    const { writes, requests, stdout } = await runAction({
+      event: commented(1),
+      list: "alice\n",
+      permissions: perm ? { someone: perm } : {},
+      comments: [comment(1, "someone", "/vouch block")],
+      block: "",
+      pulls: { 7: pr(7, "newbie") },
+    });
+    assert.deepEqual(writes, [], perm);
+    assert.deepEqual(
+      requests.map((r) => r.url),
+      ["/repos/org/proj/issues/comments/1", "/repos/org/proj/collaborators/someone/permission"],
+      perm,
+    );
+    assert.match(stdout, /someone does not have write access/);
+  }
 });
 
 test("deleted comment: nothing", async () => {
-  const { code, writes } = await runAction({ event: commented(1), list: "alice\n", ...team });
+  const { code, writes } = await runAction({ event: commented(1), list: "alice\n", ...writer });
   assert.equal(code, 0);
   assert.deepEqual(writes, []);
 });
@@ -622,7 +633,7 @@ test("edited-comment events are ignored", async () => {
   const { requests } = await runAction({
     event: { name: "issue_comment", payload: { action: "edited", comment: { id: 1 } } },
     list: "alice\n",
-    ...team,
+    ...writer,
   });
   assert.equal(requests.length, 0);
 });
@@ -631,7 +642,7 @@ test("/vouch revoke: removes the author and closes their open PR", async () => {
   const { writes, listText, output } = await runAction({
     event: commented(1),
     list: "alice\nnewbie  # was vouched\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch revoke")],
     pulls: { 7: pr(7, "newbie") },
   });
@@ -648,18 +659,18 @@ test("/vouch revoke for an unlisted author: no commit, still closes", async () =
   const { writes } = await runAction({
     event: commented(1),
     list: "alice\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch revoke")],
     pulls: { 7: pr(7, "newbie") },
   });
   assert.deepEqual(short(writes), closes(7));
 });
 
-test("/vouch revoke on a PR a team member reopened: stays open", async () => {
+test("/vouch revoke on a PR a writer reopened: stays open", async () => {
   const { writes } = await runAction({
     event: commented(1),
     list: "alice\nnewbie\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch revoke")],
     pulls: { 7: pr(7, "newbie") },
     events: { 7: [{ event: "reopened", actor: { login: "maint" } }] },
@@ -672,7 +683,7 @@ test("/vouch block: adds to the blocklist, leaves the allowlist, closes the PR",
     event: commented(1),
     list: "alice\nspammer\n",
     block: "",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch block")],
     pulls: { 7: pr(7, "spammer") },
   });
@@ -689,7 +700,7 @@ test("/vouch block for an already-blocked author: no commit", async () => {
     event: commented(1),
     list: "alice\n",
     block: "spammer\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch block")],
     pulls: { 7: closed(7, "spammer") },
   });
@@ -700,7 +711,7 @@ test("/vouch block without blocklist-path is ignored", async () => {
   const { writes, stdout } = await runAction({
     event: commented(1),
     list: "alice\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch block")],
     pulls: { 7: pr(7, "spammer") },
   });
@@ -714,7 +725,7 @@ test("blocked authors: allow and revoke are ignored", async () => {
       event: commented(1),
       list: "alice\neve\n",
       block: "eve\n",
-      ...team,
+      ...writer,
       comments: [comment(1, "maint", `/vouch ${sub}`)],
       pulls: { 7: closed(7, "eve") },
     });
@@ -727,7 +738,7 @@ test("/vouch ignore: labels the PR without reopening or allowing", async () => {
   const { writes, listText, audit } = await runAction({
     event: commented(1),
     list: "alice\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch ignore")],
     pulls: { 7: closed(7, "newbie") },
   });
@@ -744,7 +755,7 @@ test("/vouch ignore on an already-labeled PR: nothing", async () => {
   const { writes } = await runAction({
     event: commented(1),
     list: "alice\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch ignore")],
     pulls: { 7: pr(7, "newbie", { labels: [{ name: "vouch-ignore" }] }) },
   });
@@ -766,7 +777,7 @@ test("audit log: commit and reopen", async () => {
   const { audit } = await runAction({
     event: commented(1),
     list: "alice\n",
-    ...team,
+    ...writer,
     comments: [comment(1, "maint", "/vouch allow")],
     pulls: { 7: closed(7, "newbie") },
   });
@@ -830,7 +841,7 @@ test("dry run: no writes, audit lists what would happen", async () => {
       serverUrl: "https://ghe.example",
       list: "alice\n",
       block: "eve\n",
-      ...team,
+      ...writer,
       ...opts,
     });
     assert.equal(code, 0);

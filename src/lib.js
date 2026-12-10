@@ -60,7 +60,7 @@ export function parseVouch(body) {
   return command === "/vouch" ? sub : null;
 }
 
-// Parses "owner/repo" or "org/team-slug".
+// Parses "owner/repo".
 export function parsePair(value, inputName) {
   const m = /^([\w.-]+)\/([\w.-]+)$/.exec(value);
   if (!m) throw new Error(`${inputName} must be "owner/name", got "${value}"`);

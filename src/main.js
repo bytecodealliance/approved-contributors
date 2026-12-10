@@ -1,4 +1,4 @@
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import {
   appendLogin,
   contentsUrl,
@@ -10,13 +10,6 @@ import {
   removeLogin,
   renderMessage,
 } from "./lib.js";
-
-// How far back to look for /vouch comments; generous so that delayed or
-// skipped scheduled runs don't miss any.
-const VOUCH_LOOKBACK_MS = 24 * 60 * 60 * 1000;
-
-// Only PRs opened this recently are closed; older ones are left alone.
-const CLOSE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 function input(name, { required = false } = {}) {
   const value = (process.env[`INPUT_${name.toUpperCase()}`] ?? "").trim();
@@ -64,7 +57,7 @@ async function fetchWithRetry(url, init) {
   }
 }
 
-async function github(token, url, { method = "GET", body, allow404 = false } = {}) {
+async function github(token, url, { method = "GET", body, allow404 = false, allow409 = false } = {}) {
   const res = await fetchWithRetry(url, {
     method,
     headers: {
@@ -77,6 +70,7 @@ async function github(token, url, { method = "GET", body, allow404 = false } = {
     body: body ? JSON.stringify(body) : undefined,
   });
   if (allow404 && res.status === 404) return null;
+  if (allow409 && res.status === 409) return res;
   if (!res.ok) {
     const detail = await res.text();
     throw new Error(`${method} ${url} failed: ${res.status} ${res.statusText}: ${detail}`);
@@ -96,16 +90,21 @@ async function paginate(token, url, opts) {
 }
 
 // Effective permission, including team, org base, and enterprise grants.
-// 404 means the user has no access to the repository.
+// 404 means the user has no access to the repository. Cached per login, as
+// issue events can name the same actors many times.
 async function hasWriteAccess(ctx, login) {
-  const res = await github(
-    ctx.token,
-    `${ctx.repoUrl}/collaborators/${encodeURIComponent(login)}/permission`,
-    { allow404: true },
-  );
-  if (!res) return false;
-  const { permission } = await res.json();
-  return permission === "admin" || permission === "write";
+  if (!login) return false;
+  const key = login.toLowerCase();
+  if (!ctx.writers.has(key)) {
+    const res = await github(
+      ctx.token,
+      `${ctx.repoUrl}/collaborators/${encodeURIComponent(login)}/permission`,
+      { allow404: true },
+    );
+    const permission = res && (await res.json()).permission;
+    ctx.writers.set(key, permission === "admin" || permission === "write");
+  }
+  return ctx.writers.get(key);
 }
 
 async function readList(ctx, path) {
@@ -119,31 +118,212 @@ function prUrl(ctx, number) {
   return `${ctx.serverUrl}/${ctx.repo}/pull/${number}`;
 }
 
-// In dry-run, only the in-memory list changes, so later decisions in the
-// run match what a real run would do.
-async function writeList(ctx, list, text, message, pr) {
-  if (!ctx.dryRun) {
-    const res = await github(ctx.permsToken, contentsUrl(ctx.apiUrl, ctx.permsRepo, list.path), {
-      method: "PUT",
-      body: {
-        message,
-        content: Buffer.from(text).toString("base64"),
-        sha: list.sha,
-        ...(ctx.permsRef && { branch: ctx.permsRef }),
-      },
+const LIST_WRITE_ATTEMPTS = 3;
+
+// `edit` maps the list text to its new text, or null if no change is needed.
+// Runs aren't serialized, so a conflicting commit (409) is retried on a fresh
+// read. In dry-run, only the in-memory list changes.
+async function updateList(ctx, list, edit, message, pr) {
+  for (let attempt = 1; ; attempt++) {
+    const text = edit(list.text);
+    if (text === null) return;
+    if (!ctx.dryRun) {
+      const res = await github(ctx.permsToken, contentsUrl(ctx.apiUrl, ctx.permsRepo, list.path), {
+        method: "PUT",
+        body: {
+          message,
+          content: Buffer.from(text).toString("base64"),
+          sha: list.sha,
+          ...(ctx.permsRef && { branch: ctx.permsRef }),
+        },
+        allow409: attempt < LIST_WRITE_ATTEMPTS,
+      });
+      if (res.status === 409) {
+        console.log(`Conflict writing ${list.path}; re-reading it.`);
+        Object.assign(list, await readList(ctx, list.path));
+        continue;
+      }
+      list.sha = (await res.json()).content.sha;
+    }
+    list.text = text;
+    list.logins = parseList(text);
+    audit(ctx, "commit", {
+      file: `${ctx.permsRepo}:${list.path}`,
+      ...(!ctx.dryRun && { sha: list.sha }),
+      pr: prUrl(ctx, pr),
+      message: JSON.stringify(message.split("\n")[0]),
     });
-    list.sha = (await res.json()).content.sha;
+    return;
   }
-  list.text = text;
-  list.logins = parseList(text);
-  audit(ctx, "commit", {
-    file: `${ctx.permsRepo}:${list.path}`,
-    ...(!ctx.dryRun && { sha: list.sha }),
-    pr: prUrl(ctx, pr),
-    message: JSON.stringify(message.split("\n")[0]),
-  });
 }
 
+async function vouchError(ctx, c, command) {
+  // Anyone with write access can edit others' comments.
+  if (c.updated_at !== c.created_at) return "edited comments are not trusted";
+  if (!["allow", "revoke", "block", "ignore"].includes(command)) {
+    return `unknown command "/vouch ${command}"`;
+  }
+  if (command === "block" && !ctx.blockPath) return `"/vouch block" requires blocklist-path`;
+  if (!(await hasWriteAccess(ctx, c.user.login))) return `${c.user.login} does not have write access`;
+  return null;
+}
+
+// Why a writer exempts this PR, or null: one reopened it, or it carries
+// ignore-label and one added it or commented `/vouch ignore`. `reopenedBy` is
+// the sender of a reopened event, which the events API may not list yet.
+async function exemption(ctx, pr, reopenedBy) {
+  if (await hasWriteAccess(ctx, reopenedBy)) return `reopened by ${reopenedBy}`;
+  const events = await paginate(ctx.token, `${ctx.repoUrl}/issues/${pr.number}/events?per_page=100`);
+  for (const e of events) {
+    if (e.event === "reopened" && (await hasWriteAccess(ctx, e.actor?.login))) {
+      return `reopened by ${e.actor.login}`;
+    }
+  }
+
+  if (!pr.labels?.some((l) => l.name === ctx.ignoreLabel)) return null;
+  for (const e of events) {
+    if (e.event === "labeled" && e.label?.name === ctx.ignoreLabel && (await hasWriteAccess(ctx, e.actor?.login))) {
+      return `labeled ${ctx.ignoreLabel} by ${e.actor.login}`;
+    }
+  }
+  const comments = await paginate(ctx.token, `${ctx.repoUrl}/issues/${pr.number}/comments?per_page=100`);
+  for (const c of comments) {
+    const command = parseVouch(c.body ?? "");
+    if (command === "ignore" && (await vouchError(ctx, c, command)) === null) {
+      return `/vouch ignore by ${c.user.login}`;
+    }
+  }
+  return null;
+}
+
+// Closes `pr` if it is open and its author is blocked, or neither listed nor
+// a writer. Write access and writer exemptions override the blocklist.
+async function enforce(ctx, pr, reopenedBy) {
+  const author = pr.user.login;
+  if (pr.state !== "open") return;
+  const blocked = ctx.block !== null && isApproved(ctx.block.logins, author);
+  if (!blocked && isApproved(ctx.allow.logins, author)) return;
+  if (await hasWriteAccess(ctx, author)) return;
+  const why = await exemption(ctx, pr, reopenedBy);
+  if (why) {
+    console.log(`Leaving #${pr.number} open: ${why}.`);
+    return;
+  }
+  console.log(
+    `${ctx.dryRun ? "Would close" : "Closing"} #${pr.number}: ` +
+      `${author} is ${blocked ? "blocked" : "not an approved contributor"}.`,
+  );
+  const reason = blocked ? "blocked" : "not-approved";
+  const url = prUrl(ctx, pr.number);
+  if (ctx.dryRun) {
+    audit(ctx, "comment", { pr: url, author });
+    audit(ctx, "close", { pr: url, author, reason });
+    return;
+  }
+  const res = await github(ctx.token, `${ctx.repoUrl}/issues/${pr.number}/comments`, {
+    method: "POST",
+    body: { body: renderMessage(blocked ? ctx.blockedMessage : ctx.message, author) },
+  });
+  audit(ctx, "comment", { pr: url, author, url: (await res.json()).html_url });
+  await github(ctx.token, `${ctx.repoUrl}/pulls/${pr.number}`, {
+    method: "PATCH",
+    body: { state: "closed" },
+  });
+  audit(ctx, "close", { pr: url, author, reason });
+  ctx.closed.push(pr.number);
+}
+
+async function getPull(ctx, number) {
+  return (await github(ctx.token, `${ctx.repoUrl}/pulls/${number}`)).json();
+}
+
+async function loadLists(ctx) {
+  ctx.allow = await readList(ctx, ctx.allowPath);
+  if (ctx.allow.logins.size === 0) {
+    // Almost certainly a misconfiguration; refuse to close every PR.
+    throw new Error(`Approved contributors list ${ctx.permsRepo}:${ctx.allowPath} is empty`);
+  }
+  // Unlike the allowlist, an empty blocklist is normal, but it must exist.
+  ctx.block = ctx.blockPath ? await readList(ctx, ctx.blockPath) : null;
+}
+
+async function onPullRequest(ctx, number, reopenedBy) {
+  await loadLists(ctx);
+  await enforce(ctx, await getPull(ctx, number), reopenedBy);
+}
+
+// "allow" adds the author to the allowlist and reopens the PR; "revoke" and
+// "block" update the lists, then close the PR if it no longer passes; "ignore"
+// labels the PR so it is never closed. While an author is blocked, allow and
+// revoke are ignored.
+async function onComment(ctx, commentId) {
+  const res = await github(ctx.token, `${ctx.repoUrl}/issues/comments/${commentId}`, { allow404: true });
+  if (!res) return console.log(`Comment ${commentId} was deleted.`);
+  const c = await res.json();
+  const command = parseVouch(c.body ?? "");
+  if (command === null) return console.log("Not a /vouch comment.");
+  const number = /\/pull\/(\d+)#/.exec(c.html_url)?.[1];
+  if (!number) return console.log(`Ignoring ${c.html_url}: not a pull request.`);
+  const error = await vouchError(ctx, c, command);
+  if (error) return console.log(`Ignoring ${c.html_url}: ${error}.`);
+
+  await loadLists(ctx);
+
+  const pr = await getPull(ctx, number);
+  const author = pr.user.login;
+  const by = `by ${c.user.login}\n\nVia: ${c.html_url}`;
+
+  if (command === "ignore") {
+    if (pr.labels?.some((l) => l.name === ctx.ignoreLabel)) return;
+    console.log(`Labeling #${pr.number} ${ctx.ignoreLabel}.`);
+    if (!ctx.dryRun) {
+      await github(ctx.token, `${ctx.repoUrl}/issues/${pr.number}/labels`, {
+        method: "POST",
+        body: { labels: [ctx.ignoreLabel] },
+      });
+    }
+    audit(ctx, "label", { pr: prUrl(ctx, pr.number), label: ctx.ignoreLabel, via: c.html_url });
+    return;
+  }
+
+  if (command === "block") {
+    console.log(`Blocking ${author} (${c.html_url}).`);
+    await updateList(
+      ctx,
+      ctx.block,
+      (t) => (isApproved(parseList(t), author) ? null : appendLogin(t, author)),
+      `block ${author} ${by}`,
+      pr.number,
+    );
+    return enforce(ctx, pr);
+  }
+
+  if (isApproved(ctx.block?.logins ?? new Set(), author)) {
+    return console.log(`Ignoring "/vouch ${command}" for ${author}: they are on the blocklist.`);
+  }
+
+  if (command === "revoke") {
+    console.log(`Revoking ${author} (${c.html_url}).`);
+    await updateList(
+      ctx,
+      ctx.allow,
+      (t) => (isApproved(parseList(t), author) ? removeLogin(t, author) : null),
+      `revoke ${author} ${by}`,
+      pr.number,
+    );
+    return enforce(ctx, pr);
+  }
+
+  console.log(`Allowing ${author} (${c.html_url}).`);
+  await updateList(
+    ctx,
+    ctx.allow,
+    (t) => (isApproved(parseList(t), author) ? null : appendLogin(t, author)),
+    `allow ${author} ${by}`,
+    pr.number,
+  );
+  if (pr.state === "closed" && !pr.merged) await reopen(ctx, pr.number, c.html_url);
+}
 
 async function reopen(ctx, number, via) {
   console.log(`${ctx.dryRun ? "Would reopen" : "Reopening"} #${number}.`);
@@ -156,212 +336,30 @@ async function reopen(ctx, number, via) {
     }
     audit(ctx, "reopen", { pr: prUrl(ctx, number), via });
   } catch (err) {
-    // e.g. the head branch was deleted; don't let one PR block the sweep.
+    // e.g. the head branch was deleted.
     console.log(`::warning::Could not reopen #${number}: ${err.message}`);
   }
 }
 
-async function readTeam(ctx) {
-  const [org, slug] = parsePair(ctx.vouchTeam, "vouch-team");
-  const members = await paginate(
-    ctx.permsToken,
-    `${ctx.apiUrl}/orgs/${org}/teams/${slug}/members?per_page=100`,
-    { allow404: true },
-  );
-  if (!members) {
-    throw new Error(
-      `Cannot read team ${ctx.vouchTeam}: check that it exists and that ` +
-        "permissions-token has organization Members: read permission",
-    );
+// Only the event name, action, PR or comment number, and reopen sender are
+// taken from the payload; everything else is re-read from the API.
+async function dispatch(ctx) {
+  const event = process.env.GITHUB_EVENT_NAME;
+  const payload = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+  if (event === "pull_request_target") {
+    if (!["opened", "reopened"].includes(payload.action)) {
+      return console.log(`Nothing to do for pull_request_target.${payload.action}.`);
+    }
+    const reopenedBy = payload.action === "reopened" ? payload.sender?.login : undefined;
+    return onPullRequest(ctx, payload.pull_request.number, reopenedBy);
   }
-  return new Set(members.map((m) => m.login.toLowerCase()));
+  if (event === "issue_comment") {
+    if (payload.action !== "created") return console.log(`Nothing to do for issue_comment.${payload.action}.`);
+    return onComment(ctx, payload.comment.id);
+  }
+  throw new Error(`Unsupported event "${event}": use pull_request_target and issue_comment`);
 }
 
-// The first vouch-team member to have reopened the PR, or undefined.
-async function teamReopener(ctx, team, number) {
-  const events = await paginate(ctx.token, `${ctx.repoUrl}/issues/${number}/events?per_page=100`);
-  return events.find((e) => e.event === "reopened" && team.has(e.actor?.login?.toLowerCase()))
-    ?.actor.login;
-}
-
-// Acts on recent /vouch comments by vouch-team members. Between "allow" and
-// "revoke", only each PR author's latest vouch counts, so re-reading the same
-// comments every run is idempotent. "allow" adds the author to the allowlist
-// and reopens PRs closed before the vouch; "revoke" removes them. "block"
-// adds the author to the blocklist, which overrides any allow; only a manual
-// edit of the blocklist undoes it. "ignore" applies to its PR only, not the
-// author; returns the numbers of ignored PRs.
-async function processVouches(ctx, team, allow, block) {
-  const since = new Date(Date.now() - VOUCH_LOOKBACK_MS).toISOString();
-  const comments = await paginate(
-    ctx.token,
-    `${ctx.repoUrl}/issues/comments?since=${encodeURIComponent(since)}&per_page=100`,
-  );
-  comments.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id - b.id);
-
-  const ignored = new Set();
-  const pulls = new Map();
-  // Lowercased author -> { last, allows, block }. `allows` holds the allow
-  // vouches since the author's most recent revoke; `block` is the latest block.
-  const byAuthor = new Map();
-  for (const c of comments) {
-    const command = parseVouch(c.body ?? "");
-    const number = /\/pull\/(\d+)#/.exec(c.html_url)?.[1];
-    if (command === null || !number) continue;
-
-    const maintainer = c.user.login;
-    if (!team.has(maintainer.toLowerCase())) {
-      console.log(`Ignoring ${c.html_url}: ${maintainer} is not in ${ctx.vouchTeam}.`);
-      continue;
-    }
-    // Anyone with write access can edit others' comments.
-    if (c.updated_at !== c.created_at) {
-      console.log(`Ignoring ${c.html_url}: edited comments are not trusted.`);
-      continue;
-    }
-    if (!["allow", "revoke", "block", "ignore"].includes(command)) {
-      console.log(`Ignoring ${c.html_url}: unknown command "/vouch ${command}".`);
-      continue;
-    }
-    if (command === "block" && !block) {
-      console.log(`Ignoring ${c.html_url}: "/vouch block" requires blocklist-path.`);
-      continue;
-    }
-    if (command === "ignore") {
-      ignored.add(Number(number));
-      continue;
-    }
-
-    if (!pulls.has(number)) {
-      pulls.set(number, await (await github(ctx.token, `${ctx.repoUrl}/pulls/${number}`)).json());
-    }
-    const pr = pulls.get(number);
-    const key = pr.user.login.toLowerCase();
-    const state = byAuthor.get(key) ?? { allows: [] };
-    if (command === "block") {
-      state.block = { c, pr };
-    } else {
-      if (command === "revoke") state.allows = [];
-      else state.allows.push({ c, pr });
-      state.last = { c, command, pr };
-    }
-    byAuthor.set(key, state);
-  }
-
-  for (const { last, allows, block: blockVouch } of byAuthor.values()) {
-    const author = (last ?? blockVouch).pr.user.login;
-    if (blockVouch && !isApproved(block.logins, author)) {
-      console.log(`Adding ${author} to the blocklist (${blockVouch.c.html_url}).`);
-      await writeList(
-        ctx,
-        block,
-        appendLogin(block.text, author),
-        `block ${author} by ${blockVouch.c.user.login}\n\nVia: ${blockVouch.c.html_url}`,
-        blockVouch.pr.number,
-      );
-    }
-    if (!last) continue;
-    if (block && isApproved(block.logins, author)) {
-      console.log(`Ignoring "/vouch ${last.command}" for ${author}: they are on the blocklist.`);
-      continue;
-    }
-    const listed = isApproved(allow.logins, author);
-    if (last.command === "revoke") {
-      if (!listed) continue;
-      console.log(`Removing ${author} from the allowlist (${last.c.html_url}).`);
-      await writeList(
-        ctx,
-        allow,
-        removeLogin(allow.text, author),
-        `revoke ${author} by ${last.c.user.login}\n\nVia: ${last.c.html_url}`,
-        last.pr.number,
-      );
-      continue;
-    }
-    if (!listed) {
-      console.log(`Adding ${author} to the allowlist (${last.c.html_url}).`);
-      await writeList(
-        ctx,
-        allow,
-        appendLogin(allow.text, author),
-        `allow ${author} by ${last.c.user.login}\n\nVia: ${last.c.html_url}`,
-        last.pr.number,
-      );
-    }
-    const reopened = new Set();
-    for (const { c, pr } of allows) {
-      if (reopened.has(pr.number)) continue;
-      if (pr.state === "closed" && !pr.merged && Date.parse(pr.closed_at) < Date.parse(c.created_at)) {
-        reopened.add(pr.number);
-        await reopen(ctx, pr.number, c.html_url);
-      }
-    }
-  }
-  return ignored;
-}
-
-// Write access exempts an author from both lists. PRs the vouch team ignored
-// or ever reopened are left alone, so the team can admit a single PR without
-// allowing its author.
-async function closeUnapproved(ctx, team, ignored, allow, block) {
-  const writers = new Map();
-  const closed = [];
-  const cutoff = Date.now() - CLOSE_MAX_AGE_MS;
-  let url = `${ctx.repoUrl}/pulls?state=open&sort=created&direction=desc&per_page=100`;
-  const recent = [];
-  while (url) {
-    const res = await github(ctx.token, url);
-    const page = await res.json();
-    const fresh = page.filter((pr) => Date.parse(pr.created_at) >= cutoff);
-    recent.push(...fresh);
-    // Newest first, so a page with any old PR is the last one we need.
-    url = fresh.length === page.length ? nextLink(res.headers.get("link")) : null;
-  }
-  for (const pr of recent) {
-    const author = pr.user.login;
-    const blocked = block !== null && isApproved(block.logins, author);
-    if (!blocked && isApproved(allow.logins, author)) continue;
-    if (ignored.has(pr.number)) {
-      console.log(`Leaving #${pr.number} open: /vouch ignore.`);
-      continue;
-    }
-    if (!writers.has(author)) writers.set(author, await hasWriteAccess(ctx, author));
-    if (writers.get(author)) continue;
-    if (team) {
-      const reopener = await teamReopener(ctx, team, pr.number);
-      if (reopener) {
-        console.log(`Leaving #${pr.number} open: reopened by ${reopener} of ${ctx.vouchTeam}.`);
-        continue;
-      }
-    }
-    console.log(
-      `${ctx.dryRun ? "Would close" : "Closing"} #${pr.number}: ` +
-        `${author} is ${blocked ? "blocked" : "not an approved contributor"}.`,
-    );
-    const reason = blocked ? "blocked" : "not-approved";
-    const url = prUrl(ctx, pr.number);
-    if (ctx.dryRun) {
-      audit(ctx, "comment", { pr: url, author });
-      audit(ctx, "close", { pr: url, author, reason });
-      continue;
-    }
-    const res = await github(ctx.token, `${ctx.repoUrl}/issues/${pr.number}/comments`, {
-      method: "POST",
-      body: { body: renderMessage(blocked ? ctx.blockedMessage : ctx.message, author) },
-    });
-    audit(ctx, "comment", { pr: url, author, url: (await res.json()).html_url });
-    await github(ctx.token, `${ctx.repoUrl}/pulls/${pr.number}`, {
-      method: "PATCH",
-      body: { state: "closed" },
-    });
-    audit(ctx, "close", { pr: url, author, reason });
-    closed.push(pr.number);
-  }
-  return closed;
-}
-
-// Deliberately ignores the triggering event's payload: every decision comes
-// from the API, so nothing a PR author controls can influence this run.
 async function run() {
   const apiUrl = process.env.GITHUB_API_URL ?? "https://api.github.com";
   const token = input("token", { required: true });
@@ -382,36 +380,20 @@ async function run() {
     permsToken: input("permissions-token") || token,
     allowPath: input("allowlist-path", { required: true }),
     blockPath: input("blocklist-path"),
-    vouchTeam: input("vouch-team"),
+    ignoreLabel: input("ignore-label") || "vouch-ignore",
+    writers: new Map(),
     audit: [],
+    closed: [],
   };
   try {
-    await sweep(ctx);
+    if (ctx.blockPath) ctx.blockedMessage = input("blocked-message", { required: true });
+    parsePair(ctx.permsRepo, "permissions-repo");
+    await dispatch(ctx);
+    setOutput("closed", JSON.stringify(ctx.closed));
   } finally {
     // Also on failure, so partial runs are accounted for.
     printAudit(ctx);
   }
-}
-
-async function sweep(ctx) {
-  if (ctx.blockPath) ctx.blockedMessage = input("blocked-message", { required: true });
-  parsePair(ctx.permsRepo, "permissions-repo");
-
-  const allow = await readList(ctx, ctx.allowPath);
-  if (allow.logins.size === 0) {
-    // Almost certainly a misconfiguration; refuse to close every PR.
-    throw new Error(`Approved contributors list ${ctx.permsRepo}:${ctx.allowPath} is empty`);
-  }
-  // Unlike the allowlist, an empty blocklist is normal, but it must exist.
-  const block = ctx.blockPath ? await readList(ctx, ctx.blockPath) : null;
-  const team = ctx.vouchTeam ? await readTeam(ctx) : null;
-  const ignored = team ? await processVouches(ctx, team, allow, block) : new Set();
-
-  const closed = await closeUnapproved(ctx, team, ignored, allow, block);
-  if (!ctx.dryRun) {
-    console.log(closed.length ? `Closed ${closed.length} pull request(s).` : "Nothing to close.");
-  }
-  setOutput("closed", JSON.stringify(closed));
 }
 
 run().catch((err) => {

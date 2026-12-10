@@ -1,21 +1,25 @@
 # Copy to .github/workflows/ in the repository you want to protect.
 name: Approved Contributors
+# pull_request_target runs this workflow from the default branch with a
+# write token, even for PRs from forks. That is safe only because this job
+# never checks out or runs code from the PR. Keep it that way.
 on:
-  schedule:
-    - cron: "*/5 * * * *"
-  workflow_dispatch:
+  pull_request_target:
+    types: [opened, reopened]
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: write
   pull-requests: write
   issues: write
 
-concurrency:
-  group: approved-contributors
-  cancel-in-progress: false
-
 jobs:
-  sweep:
+  enforce:
+    # Skip comments that can't be /vouch commands without spending a runner.
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event.issue.pull_request && contains(github.event.comment.body, '/vouch'))
     runs-on: ubuntu-latest
     steps:
       # Have a bytecodealliance org owner add the `ba-approved-contributors`
@@ -34,7 +38,6 @@ jobs:
           allowlist-path: wasmtime-wasmtools-witbindgen-allowlist.txt
           blocklist-path: wasmtime-wasmtools-witbindgen-blocklist.txt
           permissions-token: ${{ steps.app-token.outputs.token }}
-          vouch-team: bytecodealliance/wasmtime-core
           message: |
             Thanks for the PR, @{author}! This project only accepts pull
             requests from approved contributors, so it has been closed

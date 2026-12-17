@@ -19,7 +19,7 @@ jobs:
     # Skip comments that can't be /vouch commands without spending a runner.
     if: >-
       github.event_name == 'pull_request_target' ||
-      (github.event.issue.pull_request && contains(github.event.comment.body, '/vouch'))
+      contains(github.event.comment.body, '/vouch')
     runs-on: ubuntu-latest
     steps:
       # Have a bytecodealliance org owner add the `ba-approved-contributors`

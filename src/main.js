@@ -122,8 +122,9 @@ const LIST_WRITE_ATTEMPTS = 3;
 
 // `edit` maps the list text to its new text, or null if no change is needed.
 // Runs aren't serialized, so a conflicting commit (409) is retried on a fresh
-// read. In dry-run, only the in-memory list changes.
-async function updateList(ctx, list, edit, message, pr) {
+// read. In dry-run, only the in-memory list changes. `on` names the PR or
+// issue for the audit log.
+async function updateList(ctx, list, edit, message, on) {
   for (let attempt = 1; ; attempt++) {
     const text = edit(list.text);
     if (text === null) return;
@@ -150,7 +151,7 @@ async function updateList(ctx, list, edit, message, pr) {
     audit(ctx, "commit", {
       file: `${ctx.permsRepo}:${list.path}`,
       ...(!ctx.dryRun && { sha: list.sha }),
-      pr: prUrl(ctx, pr),
+      ...on,
       message: JSON.stringify(message.split("\n")[0]),
     });
     return;
@@ -237,6 +238,10 @@ async function getPull(ctx, number) {
   return (await github(ctx.token, `${ctx.repoUrl}/pulls/${number}`)).json();
 }
 
+async function getIssue(ctx, number) {
+  return (await github(ctx.token, `${ctx.repoUrl}/issues/${number}`)).json();
+}
+
 async function loadLists(ctx) {
   ctx.allow = await readList(ctx, ctx.allowPath);
   if (ctx.allow.logins.size === 0) {
@@ -252,26 +257,31 @@ async function onPullRequest(ctx, number, reopenedBy) {
   await enforce(ctx, await getPull(ctx, number), reopenedBy);
 }
 
-// "allow" adds the author to the allowlist and reopens the PR; "revoke" and
-// "block" update the lists, then close the PR if it no longer passes; "ignore"
-// labels the PR so it is never closed. While an author is blocked, allow and
-// revoke are ignored.
+// The subject is the author of the PR or issue. "allow" adds them to the
+// allowlist and reopens the PR; "revoke" and "block" update the lists, then
+// close the PR if it no longer passes; "ignore" labels the PR so it is never
+// closed. On an issue, only the lists change. While an author is blocked,
+// allow and revoke are ignored.
 async function onComment(ctx, commentId) {
   const res = await github(ctx.token, `${ctx.repoUrl}/issues/comments/${commentId}`, { allow404: true });
   if (!res) return console.log(`Comment ${commentId} was deleted.`);
   const c = await res.json();
   const command = parseVouch(c.body ?? "");
   if (command === null) return console.log("Not a /vouch comment.");
-  const number = /\/pull\/(\d+)#/.exec(c.html_url)?.[1];
-  if (!number) return console.log(`Ignoring ${c.html_url}: not a pull request.`);
+  const [, kind, number] = /\/(pull|issues)\/(\d+)#/.exec(c.html_url) ?? [];
+  if (!number) return console.log(`Ignoring ${c.html_url}: not a pull request or issue.`);
+  if (kind === "issues" && command === "ignore") {
+    return console.log(`Ignoring ${c.html_url}: "/vouch ignore" only applies to pull requests.`);
+  }
   const error = await vouchError(ctx, c, command);
   if (error) return console.log(`Ignoring ${c.html_url}: ${error}.`);
 
   await loadLists(ctx);
 
-  const pr = await getPull(ctx, number);
-  const author = pr.user.login;
+  const pr = kind === "pull" ? await getPull(ctx, number) : null;
+  const author = (pr ?? (await getIssue(ctx, number))).user.login;
   const by = `by ${c.user.login}\n\nVia: ${c.html_url}`;
+  const on = pr ? { pr: prUrl(ctx, number) } : { issue: `${ctx.serverUrl}/${ctx.repo}/issues/${number}` };
 
   if (command === "ignore") {
     if (pr.labels?.some((l) => l.name === ctx.ignoreLabel)) return;
@@ -293,9 +303,10 @@ async function onComment(ctx, commentId) {
       ctx.block,
       (t) => (isApproved(parseList(t), author) ? null : appendLogin(t, author)),
       `block ${author} ${by}`,
-      pr.number,
+      on,
     );
-    return enforce(ctx, pr);
+    if (pr) await enforce(ctx, pr);
+    return;
   }
 
   if (isApproved(ctx.block?.logins ?? new Set(), author)) {
@@ -309,9 +320,10 @@ async function onComment(ctx, commentId) {
       ctx.allow,
       (t) => (isApproved(parseList(t), author) ? removeLogin(t, author) : null),
       `revoke ${author} ${by}`,
-      pr.number,
+      on,
     );
-    return enforce(ctx, pr);
+    if (pr) await enforce(ctx, pr);
+    return;
   }
 
   console.log(`Allowing ${author} (${c.html_url}).`);
@@ -320,9 +332,9 @@ async function onComment(ctx, commentId) {
     ctx.allow,
     (t) => (isApproved(parseList(t), author) ? null : appendLogin(t, author)),
     `allow ${author} ${by}`,
-    pr.number,
+    on,
   );
-  if (pr.state === "closed" && !pr.merged) await reopen(ctx, pr.number, c.html_url);
+  if (pr?.state === "closed" && !pr.merged) await reopen(ctx, pr.number, c.html_url);
 }
 
 async function reopen(ctx, number, via) {

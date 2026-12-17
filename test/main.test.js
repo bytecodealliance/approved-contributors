@@ -33,6 +33,12 @@ const comment = (id, login, body, number = 7, extra = {}) => ({
   html_url: `https://github.com/org/proj/pull/${number}#issuecomment-${id}`,
   ...extra,
 });
+const issueComment = (id, login, body, number = 9, extra = {}) =>
+  comment(id, login, body, number, {
+    html_url: `https://github.com/org/proj/issues/${number}#issuecomment-${id}`,
+    ...extra,
+  });
+const issue = (number, login) => ({ number, state: "open", user: { login } });
 
 const opened = (number) => ({ name: "pull_request_target", payload: { action: "opened", pull_request: { number } } });
 const reopened = (number, sender) => ({
@@ -45,7 +51,9 @@ const commented = (id) => ({ name: "issue_comment", payload: { action: "created"
 // it made, plus the list texts as last written.
 //   event:       { name, payload }
 //   block:       blocklist text (undefined: blocklist-path unset)
-//   pulls:       PR number -> PR object for GET /pulls/:n
+//   pulls:       PR number -> PR object for GET /pulls/:n; PATCH updates it,
+//                so runs sharing the object see each other's closes
+//   issues:      issue number -> issue object for GET /issues/:n
 //   permissions: login -> repo permission (absent: 404)
 //   comments:    comment id -> comment for GET /issues/comments/:id; also
 //                served per PR for GET /issues/:n/comments
@@ -64,6 +72,7 @@ async function runAction({
   permissions = {},
   comments = [],
   pulls = {},
+  issues = {},
   events = {},
   conflicts = 0,
   fail = [],
@@ -113,6 +122,14 @@ async function runAction({
       const pull = /^\/repos\/org\/proj\/pulls\/(\d+)$/.exec(path);
       if (req.method === "GET" && pull) {
         return res.writeHead(200, json).end(JSON.stringify(pulls[pull[1]]));
+      }
+      if (req.method === "PATCH" && pulls[pull?.[1]]) {
+        Object.assign(pulls[pull[1]], JSON.parse(body));
+        return res.writeHead(200, json).end("{}");
+      }
+      const iss = /^\/repos\/org\/proj\/issues\/(\d+)$/.exec(path);
+      if (req.method === "GET" && iss) {
+        return res.writeHead(200, json).end(JSON.stringify(issues[iss[1]]));
       }
       if (path.startsWith("/repos/org/proj/collaborators/")) {
         const login = decodeURIComponent(path.split("/")[5]);
@@ -571,13 +588,15 @@ test("list commit conflict: gives up after 3 attempts", async () => {
   assert.match(stdout, /::error::PUT .* 409/);
 });
 
-test("ignored comments: non-writer, edited, unknown command, issues, non-vouch", async () => {
+test("ignored comments: non-writer, edited, unknown command, ignore on an issue, non-vouch", async () => {
   for (const c of [
     comment(1, "mallory", "/vouch allow"),
+    issueComment(1, "mallory", "/vouch allow"),
     comment(1, "maint", "/vouch allow", 7, { updated_at: "2026-11-16T10:06:00Z" }),
+    issueComment(1, "maint", "/vouch allow", 9, { updated_at: "2026-11-16T10:06:00Z" }),
     comment(1, "maint", "/vouch deny"),
     comment(1, "maint", "/vouch toString"),
-    comment(1, "maint", "/vouch allow", 9, { html_url: "https://github.com/org/proj/issues/9#issuecomment-1" }),
+    issueComment(1, "maint", "/vouch ignore"),
     comment(1, "maint", "lgtm, /vouch allow"),
   ]) {
     const { code, writes, requests } = await runAction({
@@ -586,11 +605,83 @@ test("ignored comments: non-writer, edited, unknown command, issues, non-vouch",
       ...writer,
       comments: [c],
       pulls: { 7: closed(7, "newbie") },
+      issues: { 9: issue(9, "newbie") },
     });
     assert.equal(code, 0);
     assert.deepEqual(writes, [], c.body);
-    assert.ok(!requests.some((r) => /\/pulls\/\d+$/.test(r.url)), c.body);
+    assert.ok(!requests.some((r) => /\/(pulls|issues)\/\d+$/.test(r.url)), c.body);
   }
+});
+
+test("/vouch on an issue: updates the lists for the issue author, nothing else", async () => {
+  for (const [sub, list, block, expected] of [
+    ["allow", "alice\n", "", { listText: "alice\nreporter\n", blockText: "" }],
+    ["revoke", "alice\nreporter\n", "", { listText: "alice\n", blockText: "" }],
+    ["block", "alice\n", "", { listText: "alice\n", blockText: "reporter\n" }],
+  ]) {
+    const { code, writes, requests, listText, blockText, audit } = await runAction({
+      event: commented(1),
+      list,
+      block,
+      ...writer,
+      comments: [issueComment(1, "maint", `/vouch ${sub}`)],
+      issues: { 9: issue(9, "reporter") },
+    });
+    assert.equal(code, 0, sub);
+    assert.deepEqual({ listText, blockText }, expected, sub);
+    assert.equal(writes.length, 1, sub);
+    assert.equal(writes[0][0], "PUT", sub);
+    assert.equal(
+      writes[0][3].message,
+      `${sub} reporter by maint\n\nVia: https://github.com/org/proj/issues/9#issuecomment-1`,
+    );
+    assert.ok(!requests.some((r) => r.url.includes("/pulls/")), sub);
+    const file = sub === "block" ? "blocked.txt" : "approved.txt";
+    assert.deepEqual(audit, [
+      `commit file=org/gov:${file} sha=sha1 issue=https://github.com/org/proj/issues/9 message="${sub} reporter by maint"`,
+    ]);
+  }
+});
+
+test("closed PR, /vouch on an issue, author reopens the PR: stays open", async () => {
+  const pulls = { 1: pr(1, "newbie") };
+
+  const first = await runAction({ event: opened(1), pulls, list: "alice\n", ...writer });
+  assert.deepEqual(short(first.writes), closes(1));
+  assert.equal(pulls[1].state, "closed");
+
+  const vouch = await runAction({
+    event: commented(1),
+    list: first.listText,
+    ...writer,
+    comments: [issueComment(1, "maint", "/vouch")],
+    issues: { 9: issue(9, "newbie") },
+    pulls,
+  });
+  assert.equal(vouch.listText, "alice\nnewbie\n");
+  assert.deepEqual(short(vouch.writes), [["PUT", "/repos/org/gov/contents/approved.txt"]]);
+  assert.equal(pulls[1].state, "closed");
+
+  pulls[1].state = "open";
+  const again = await runAction({ event: reopened(1, "newbie"), pulls, list: vouch.listText, ...writer });
+  assert.equal(again.code, 0);
+  assert.deepEqual(again.writes, []);
+  assert.equal(pulls[1].state, "open");
+  // Let through by the allowlist, not by a writer-reopen exemption.
+  assert.ok(!again.requests.some((r) => r.url.includes("/events")));
+});
+
+test("/vouch on an issue by a blocked author: allow is ignored", async () => {
+  const { writes, stdout } = await runAction({
+    event: commented(1),
+    list: "alice\n",
+    block: "eve\n",
+    ...writer,
+    comments: [issueComment(1, "maint", "/vouch")],
+    issues: { 9: issue(9, "eve") },
+  });
+  assert.deepEqual(writes, []);
+  assert.match(stdout, /they are on the blocklist/);
 });
 
 test("non-vouch comments don't read the lists", async () => {
@@ -832,6 +923,11 @@ test("dry run: no writes, audit lists what would happen", async () => {
       commented(1),
       { comments: [comment(1, "maint", "/vouch ignore")], pulls: { 7: pr(7, "newbie") } },
       [`label pr=${pr7(7)} label=vouch-ignore via=https://github.com/org/proj/pull/7#issuecomment-1`],
+    ],
+    [
+      commented(1),
+      { comments: [issueComment(1, "maint", "/vouch")], issues: { 9: issue(9, "reporter") } },
+      [`commit file=org/gov:approved.txt issue=https://ghe.example/org/proj/issues/9 message="allow reporter by maint"`],
     ],
   ];
   for (const [event, opts, expected] of cases) {

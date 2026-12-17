@@ -15,7 +15,8 @@ The action runs on two events:
   API](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user),
   which reflects grants from teams and organization base permissions, so
   maintainers never need to be listed.
-- `issue_comment` (`created`): acts on `/vouch` commands (see below).
+- `issue_comment` (`created`): acts on `/vouch` commands on pull requests
+  and issues (see below).
 
 Pull requests that were already open when the action was enabled are left
 alone, unless they are reopened.
@@ -36,7 +37,8 @@ checkout step to this workflow.
 ## Vouching
 
 Anyone with write (or admin, or maintain) access to the repository can
-manage the lists by commenting on a pull request:
+manage the lists by commenting on a pull request or an issue. The command
+applies to the author of that PR or issue:
 
 | Comment                                 | Effect |
 |-----------------------------------------|--------|
@@ -44,6 +46,11 @@ manage the lists by commenting on a pull request:
 | `/vouch revoke`                         | Remove the PR author from the allowlist, and close this PR if it is open. Their other open PRs are not affected. |
 | `/vouch block`                          | Add the PR author to the blocklist (requires `blocklist-path`), and close this PR with `blocked-message` if it is open. Their other open PRs are not affected. |
 | `/vouch ignore`                         | Add `ignore-label` (default `vouch-ignore`) to the PR. The action never closes a PR carrying that label. The author is not added to the allowlist, and their other PRs are unaffected. Does not reopen the PR. |
+
+On an issue, `allow`, `revoke`, and `block` only change the lists: the issue
+is left alone, and none of the author's PRs are reopened or closed. This lets
+maintainers vouch for someone who opened an issue to discuss a change before
+sending a PR. `/vouch ignore` only applies to PRs, and is ignored on issues.
 
 A writer can also admit a single PR without vouching for its author by
 reopening it by hand: the action never closes a PR that a writer has ever
@@ -123,7 +130,7 @@ Audit log: 2 action(s) taken.
 
 Other actions are `comment` and `close` (with `reason` `not-approved` or
 `blocked`), and `label` for `/vouch ignore`. For a `commit`, `pr` is the PR
-carrying the `/vouch` comment.
+carrying the `/vouch` comment, or `issue` the issue.
 
 With `dry-run: true`, the header reads `Audit log (dry run): N action(s)
 would be taken.` and entries omit `sha` and the comment `url`, which only

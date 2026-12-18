@@ -53,11 +53,19 @@ export function removeLogin(text, login) {
     .join("");
 }
 
-// Returns the subcommand of a comment whose first line starts with `/vouch`,
-// or null for any other comment. A bare `/vouch` means "allow".
+// Returns the subcommands of every line that starts with `/vouch`, in order,
+// skipping fenced code blocks. A bare `/vouch` means "allow".
 export function parseVouch(body) {
-  const [command, sub = "allow"] = body.trim().split(/\r?\n/)[0].trim().split(/\s+/);
-  return command === "/vouch" ? sub : null;
+  const commands = [];
+  let fenced = false;
+  for (const raw of body.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (/^(```|~~~)/.test(line)) fenced = !fenced;
+    if (fenced) continue;
+    const [command, sub = "allow"] = line.split(/\s+/);
+    if (command === "/vouch") commands.push(sub);
+  }
+  return commands;
 }
 
 // Parses "owner/repo".

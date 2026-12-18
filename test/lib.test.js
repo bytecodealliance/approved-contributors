@@ -70,15 +70,26 @@ test("parsePair", () => {
 });
 
 test("parseVouch", () => {
-  assert.equal(parseVouch("/vouch allow"), "allow");
-  assert.equal(parseVouch("  /vouch   allow  them\nthanks"), "allow");
-  assert.equal(parseVouch("/vouch"), "allow");
-  assert.equal(parseVouch("/vouch\nthanks for the PR!"), "allow");
-  assert.equal(parseVouch(" /vouch  \r\nrevoke"), "allow");
-  assert.equal(parseVouch("/vouch deny"), "deny");
-  assert.equal(parseVouch("/vouchallow"), null);
-  assert.equal(parseVouch("please /vouch allow"), null);
-  assert.equal(parseVouch(""), null);
+  assert.deepEqual(parseVouch("/vouch allow"), ["allow"]);
+  assert.deepEqual(parseVouch("  /vouch   allow  them\nthanks"), ["allow"]);
+  assert.deepEqual(parseVouch("/vouch"), ["allow"]);
+  assert.deepEqual(parseVouch("/vouch\nthanks for the PR!"), ["allow"]);
+  assert.deepEqual(parseVouch(" /vouch  \r\nrevoke"), ["allow"]);
+  assert.deepEqual(parseVouch("/vouch deny"), ["deny"]);
+  assert.deepEqual(parseVouch("/vouchallow"), []);
+  assert.deepEqual(parseVouch("please /vouch allow"), []);
+  assert.deepEqual(parseVouch(""), []);
+});
+
+test("parseVouch reads every /vouch line, outside code blocks and quotes", () => {
+  assert.deepEqual(
+    parseVouch("Making this a one-time allow\r\n\r\n/vouch revoke\r\n/vouch ignore"),
+    ["revoke", "ignore"],
+  );
+  assert.deepEqual(parseVouch("/vouch\nsee below\n  /vouch block  \n"), ["allow", "block"]);
+  assert.deepEqual(parseVouch("To vouch, comment:\n```\n/vouch allow\n```\n"), []);
+  assert.deepEqual(parseVouch("~~~\n/vouch\n~~~\n/vouch ignore"), ["ignore"]);
+  assert.deepEqual(parseVouch("> /vouch allow\n\nagreed"), []);
 });
 
 test("removeLogin drops matching lines only", () => {

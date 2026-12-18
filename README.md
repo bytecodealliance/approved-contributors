@@ -64,16 +64,32 @@ can allow or block an author for all of them.
 Revoking means the author needs a new vouch; blocking is a stronger judgment
 that the account is unwelcome. There is no command to unblock: maintainers
 remove the login from the blocklist by editing it in `permissions-repo`.
-Only the first line of a comment is read as the command, so the rest can
-explain the decision. While an author is blocked, `/vouch allow` and
-`/vouch revoke` for them are ignored.
+While an author is blocked, `/vouch allow` and `/vouch revoke` for them are
+ignored.
+
+Each line of a comment that starts with `/vouch` is a command, so the rest
+of the comment can explain the decision, and one comment can give several
+commands. For example, a one-time pass that leaves the author off the
+allowlist:
+
+```text
+Discussed on Zulip; letting this one PR through.
+
+/vouch revoke
+/vouch ignore
+```
+
+Commands apply in order. Once all of them have updated the lists and labels,
+the PR is reopened or closed at most once, according to the last `allow`,
+`revoke`, or `block`; a `/vouch ignore` anywhere in the comment keeps it open.
+Lines in fenced code blocks or quotes (`> /vouch`) are not commands.
 
 Each change is committed to the list with the title
 `<command> <author> by <maintainer>` (e.g. `allow octocat by alice`) and the
 body `Via: <comment link>`. Maintainers will usually be vouching on PRs the
 action already closed; that's expected.
 
-- Only comments that start with `/vouch` are considered. Comments from people
+- Only lines that start with `/vouch` are considered. Comments from people
   without write access, and unknown subcommands, are ignored.
 - Edits to comments are ignored, because anyone with write access can edit
   someone else's comment. Only a new comment counts.

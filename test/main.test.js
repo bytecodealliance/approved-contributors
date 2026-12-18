@@ -598,6 +598,8 @@ test("ignored comments: non-writer, edited, unknown command, ignore on an issue,
     comment(1, "maint", "/vouch toString"),
     issueComment(1, "maint", "/vouch ignore"),
     comment(1, "maint", "lgtm, /vouch allow"),
+    comment(1, "maint", "> /vouch allow\n\nagreed"),
+    comment(1, "maint", "Comment this:\n```\n/vouch allow\n```"),
   ]) {
     const { code, writes, requests } = await runAction({
       event: commented(1),
@@ -840,6 +842,80 @@ test("/vouch ignore: labels the PR without reopening or allowing", async () => {
   assert.deepEqual(audit, [
     "label pr=https://github.com/org/proj/pull/7 label=vouch-ignore via=https://github.com/org/proj/pull/7#issuecomment-1",
   ]);
+});
+
+test("several /vouch lines: revoke and ignore leaves the PR open", async () => {
+  for (const body of [
+    "Making this a one-time allow\r\n\r\n/vouch revoke\r\n/vouch ignore",
+    "/vouch ignore\n/vouch revoke\nthanks",
+  ]) {
+    const { code, writes, listText, audit, stdout } = await runAction({
+      event: commented(1),
+      list: "alice\nnewbie\n",
+      ...writer,
+      comments: [comment(1, "maint", body)],
+      pulls: { 7: pr(7, "newbie") },
+    });
+    assert.equal(code, 0, body);
+    assert.equal(listText, "alice\n", body);
+    assert.deepEqual(
+      short(writes).sort(),
+      [
+        ["POST", "/repos/org/proj/issues/7/labels"],
+        ["PUT", "/repos/org/gov/contents/approved.txt"],
+      ],
+      body,
+    );
+    assert.equal(audit.length, 2, body);
+    assert.match(stdout, /Leaving #7 open: \/vouch ignore by maint/, body);
+  }
+});
+
+test("several /vouch lines: the last allow, revoke, or block settles the PR", async () => {
+  for (const [body, list, state, expected] of [
+    ["/vouch revoke\n/vouch allow", "alice\nnewbie\n", "closed", "open"],
+    ["/vouch allow\n/vouch revoke", "alice\n", "closed", "closed"],
+    ["/vouch allow\n/vouch revoke", "alice\n", "open", "closed"],
+    ["/vouch allow\n/vouch block", "alice\n", "open", "closed"],
+  ]) {
+    const pulls = { 7: state === "open" ? pr(7, "newbie") : closed(7, "newbie") };
+    const { code, listText } = await runAction({
+      event: commented(1),
+      list,
+      block: "",
+      ...writer,
+      comments: [comment(1, "maint", body)],
+      pulls,
+    });
+    assert.equal(code, 0, body);
+    assert.equal(pulls[7].state, expected, `${body} on ${state}`);
+    if (body.endsWith("allow")) assert.equal(listText, "alice\nnewbie\n");
+  }
+});
+
+test("several /vouch lines: invalid ones are skipped, the rest apply", async () => {
+  const { writes, stdout } = await runAction({
+    event: commented(1),
+    list: "alice\n",
+    ...writer,
+    comments: [comment(1, "maint", "/vouch alow\n/vouch block\n/vouch ignore")],
+    pulls: { 7: closed(7, "newbie") },
+  });
+  assert.deepEqual(short(writes), [["POST", "/repos/org/proj/issues/7/labels"]]);
+  assert.match(stdout, /Ignoring "\/vouch alow" .*: unknown command/);
+  assert.match(stdout, /Ignoring "\/vouch block" .*: requires blocklist-path/);
+});
+
+test("/vouch ignore on a later line counts as an exemption", async () => {
+  const { writes, stdout } = await runAction({
+    event: opened(1),
+    list: "alice\n",
+    ...writer,
+    pulls: { 1: pr(1, "newbie", { labels: [{ name: "vouch-ignore" }] }) },
+    comments: [comment(1, "maint", "one-time pass\n\n/vouch revoke\n/vouch ignore", 1)],
+  });
+  assert.deepEqual(writes, []);
+  assert.match(stdout, /Leaving #1 open: \/vouch ignore by maint/);
 });
 
 test("/vouch ignore on an already-labeled PR: nothing", async () => {

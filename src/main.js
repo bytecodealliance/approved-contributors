@@ -158,13 +158,16 @@ async function updateList(ctx, list, edit, message, on) {
   }
 }
 
-async function vouchError(ctx, c, command) {
+function commandError(ctx, kind, command) {
+  if (!["allow", "revoke", "block", "ignore"].includes(command)) return "unknown command";
+  if (command === "block" && !ctx.blockPath) return "requires blocklist-path";
+  if (command === "ignore" && kind !== "pull") return "only applies to pull requests";
+  return null;
+}
+
+async function commentError(ctx, c) {
   // Anyone with write access can edit others' comments.
   if (c.updated_at !== c.created_at) return "edited comments are not trusted";
-  if (!["allow", "revoke", "block", "ignore"].includes(command)) {
-    return `unknown command "/vouch ${command}"`;
-  }
-  if (command === "block" && !ctx.blockPath) return `"/vouch block" requires blocklist-path`;
   if (!(await hasWriteAccess(ctx, c.user.login))) return `${c.user.login} does not have write access`;
   return null;
 }
@@ -189,8 +192,7 @@ async function exemption(ctx, pr, reopenedBy) {
   }
   const comments = await paginate(ctx.token, `${ctx.repoUrl}/issues/${pr.number}/comments?per_page=100`);
   for (const c of comments) {
-    const command = parseVouch(c.body ?? "");
-    if (command === "ignore" && (await vouchError(ctx, c, command)) === null) {
+    if (parseVouch(c.body ?? "").includes("ignore") && (await commentError(ctx, c)) === null) {
       return `/vouch ignore by ${c.user.login}`;
     }
   }
@@ -257,23 +259,27 @@ async function onPullRequest(ctx, number, reopenedBy) {
   await enforce(ctx, await getPull(ctx, number), reopenedBy);
 }
 
-// The subject is the author of the PR or issue. "allow" adds them to the
-// allowlist and reopens the PR; "revoke" and "block" update the lists, then
-// close the PR if it no longer passes; "ignore" labels the PR so it is never
-// closed. On an issue, only the lists change. While an author is blocked,
-// allow and revoke are ignored.
+// Applies each /vouch line of a comment, in order, to the author of the PR or
+// issue. "allow" adds them to the allowlist, "revoke" removes them, "block"
+// adds them to the blocklist, and "ignore" labels the PR so it is never
+// closed. While an author is blocked, allow and revoke are ignored. Once the
+// lists are updated, the last allow reopens the PR, or the last revoke or
+// block closes it if it no longer passes. On an issue, only the lists change.
 async function onComment(ctx, commentId) {
   const res = await github(ctx.token, `${ctx.repoUrl}/issues/comments/${commentId}`, { allow404: true });
   if (!res) return console.log(`Comment ${commentId} was deleted.`);
   const c = await res.json();
-  const command = parseVouch(c.body ?? "");
-  if (command === null) return console.log("Not a /vouch comment.");
+  const parsed = parseVouch(c.body ?? "");
+  if (parsed.length === 0) return console.log("Not a /vouch comment.");
   const [, kind, number] = /\/(pull|issues)\/(\d+)#/.exec(c.html_url) ?? [];
   if (!number) return console.log(`Ignoring ${c.html_url}: not a pull request or issue.`);
-  if (kind === "issues" && command === "ignore") {
-    return console.log(`Ignoring ${c.html_url}: "/vouch ignore" only applies to pull requests.`);
-  }
-  const error = await vouchError(ctx, c, command);
+  const commands = parsed.filter((command) => {
+    const error = commandError(ctx, kind, command);
+    if (error) console.log(`Ignoring "/vouch ${command}" in ${c.html_url}: ${error}.`);
+    return !error;
+  });
+  if (commands.length === 0) return;
+  const error = await commentError(ctx, c);
   if (error) return console.log(`Ignoring ${c.html_url}: ${error}.`);
 
   await loadLists(ctx);
@@ -282,59 +288,75 @@ async function onComment(ctx, commentId) {
   const author = (pr ?? (await getIssue(ctx, number))).user.login;
   const by = `by ${c.user.login}\n\nVia: ${c.html_url}`;
   const on = pr ? { pr: prUrl(ctx, number) } : { issue: `${ctx.serverUrl}/${ctx.repo}/issues/${number}` };
+  // "reopen" or "enforce", from the last allow, revoke, or block applied.
+  let settle = null;
+  let ignored = false;
 
-  if (command === "ignore") {
-    if (pr.labels?.some((l) => l.name === ctx.ignoreLabel)) return;
-    console.log(`Labeling #${pr.number} ${ctx.ignoreLabel}.`);
-    if (!ctx.dryRun) {
-      await github(ctx.token, `${ctx.repoUrl}/issues/${pr.number}/labels`, {
-        method: "POST",
-        body: { labels: [ctx.ignoreLabel] },
-      });
+  for (const command of commands) {
+    if (command === "ignore") {
+      ignored = true;
+      if (pr.labels?.some((l) => l.name === ctx.ignoreLabel)) continue;
+      console.log(`Labeling #${pr.number} ${ctx.ignoreLabel}.`);
+      if (!ctx.dryRun) {
+        await github(ctx.token, `${ctx.repoUrl}/issues/${pr.number}/labels`, {
+          method: "POST",
+          body: { labels: [ctx.ignoreLabel] },
+        });
+      }
+      pr.labels = [...(pr.labels ?? []), { name: ctx.ignoreLabel }];
+      audit(ctx, "label", { pr: prUrl(ctx, pr.number), label: ctx.ignoreLabel, via: c.html_url });
+      continue;
     }
-    audit(ctx, "label", { pr: prUrl(ctx, pr.number), label: ctx.ignoreLabel, via: c.html_url });
-    return;
-  }
 
-  if (command === "block") {
-    console.log(`Blocking ${author} (${c.html_url}).`);
-    await updateList(
-      ctx,
-      ctx.block,
-      (t) => (isApproved(parseList(t), author) ? null : appendLogin(t, author)),
-      `block ${author} ${by}`,
-      on,
-    );
-    if (pr) await enforce(ctx, pr);
-    return;
-  }
+    if (command === "block") {
+      console.log(`Blocking ${author} (${c.html_url}).`);
+      await updateList(
+        ctx,
+        ctx.block,
+        (t) => (isApproved(parseList(t), author) ? null : appendLogin(t, author)),
+        `block ${author} ${by}`,
+        on,
+      );
+      settle = "enforce";
+      continue;
+    }
 
-  if (isApproved(ctx.block?.logins ?? new Set(), author)) {
-    return console.log(`Ignoring "/vouch ${command}" for ${author}: they are on the blocklist.`);
-  }
+    if (isApproved(ctx.block?.logins ?? new Set(), author)) {
+      console.log(`Ignoring "/vouch ${command}" for ${author}: they are on the blocklist.`);
+      continue;
+    }
 
-  if (command === "revoke") {
-    console.log(`Revoking ${author} (${c.html_url}).`);
+    if (command === "revoke") {
+      console.log(`Revoking ${author} (${c.html_url}).`);
+      await updateList(
+        ctx,
+        ctx.allow,
+        (t) => (isApproved(parseList(t), author) ? removeLogin(t, author) : null),
+        `revoke ${author} ${by}`,
+        on,
+      );
+      settle = "enforce";
+      continue;
+    }
+
+    console.log(`Allowing ${author} (${c.html_url}).`);
     await updateList(
       ctx,
       ctx.allow,
-      (t) => (isApproved(parseList(t), author) ? removeLogin(t, author) : null),
-      `revoke ${author} ${by}`,
+      (t) => (isApproved(parseList(t), author) ? null : appendLogin(t, author)),
+      `allow ${author} ${by}`,
       on,
     );
-    if (pr) await enforce(ctx, pr);
-    return;
+    settle = "reopen";
   }
 
-  console.log(`Allowing ${author} (${c.html_url}).`);
-  await updateList(
-    ctx,
-    ctx.allow,
-    (t) => (isApproved(parseList(t), author) ? null : appendLogin(t, author)),
-    `allow ${author} ${by}`,
-    on,
-  );
-  if (pr?.state === "closed" && !pr.merged) await reopen(ctx, pr.number, c.html_url);
+  if (!pr) return;
+  if (settle === "reopen" && pr.state === "closed" && !pr.merged) {
+    await reopen(ctx, pr.number, c.html_url);
+  } else if (settle === "enforce" && pr.state === "open") {
+    if (ignored) console.log(`Leaving #${pr.number} open: /vouch ignore by ${c.user.login}.`);
+    else await enforce(ctx, pr);
+  }
 }
 
 async function reopen(ctx, number, via) {

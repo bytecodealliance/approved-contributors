@@ -50,6 +50,29 @@ inputs:
       when blocklist-path is set.
     required: false
     default: ""
+  introduction-prefix:
+    description: >
+      Title prefix of introduction issues, e.g. "Introduction:". When set,
+      each new introduction from an author who isn't approved gets a triage
+      issue in permissions-repo, and /vouch commands there or on the
+      introduction are carried out on it with a bot comment and close. Off
+      when empty.
+    required: false
+    default: ""
+  allowed-message:
+    description: >
+      Comment posted on an introduction before closing it for /vouch allow.
+      "{author}" is substituted as in message. Required with
+      introduction-prefix.
+    required: false
+    default: ""
+  rejected-message:
+    description: >
+      Comment posted on an introduction before closing it for /vouch reject.
+      "{author}" is substituted as in message. Required with
+      introduction-prefix.
+    required: false
+    default: ""
   token:
     description: >
       Token used to comment on, label, close, and reopen pull requests, and

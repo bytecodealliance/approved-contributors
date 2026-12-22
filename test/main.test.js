@@ -80,6 +80,10 @@ async function runAction({
   dryRun = "",
   ignoreLabel = "",
   serverUrl,
+  repository = "org/proj",
+  introPrefix = "",
+  triage = {},
+  govComments = [],
 }) {
   const requests = [];
   const files = {
@@ -118,6 +122,30 @@ async function runAction({
         }
         if (file.status !== 200) return res.writeHead(file.status).end("{}");
         return res.writeHead(200, json).end(JSON.stringify({ content: b64(file.text), sha: file.sha }));
+      }
+      if (path === "/repos/org/gov/issues") {
+        if (req.method === "POST") {
+          const n = 100 + Object.keys(triage).length;
+          triage[n] = { number: n, state: "open", ...JSON.parse(body) };
+          return res.writeHead(201, json).end(JSON.stringify({ html_url: `https://github.com/org/gov/issues/${n}` }));
+        }
+        const open = Object.values(triage).filter((t) => t.state === "open");
+        return res.writeHead(200, json).end(JSON.stringify(open));
+      }
+      const gov = /^\/repos\/org\/gov\/issues\/(\d+)$/.exec(path);
+      if (gov) {
+        if (req.method === "PATCH") Object.assign(triage[gov[1]], JSON.parse(body));
+        return res.writeHead(200, json).end(JSON.stringify(triage[gov[1]]));
+      }
+      const govOne = /^\/repos\/org\/gov\/issues\/comments\/(\d+)$/.exec(path);
+      if (govOne) {
+        const found = govComments.find((c) => String(c.id) === govOne[1]);
+        if (!found) return res.writeHead(404).end("{}");
+        return res.writeHead(200, json).end(JSON.stringify(found));
+      }
+      if (req.method === "PATCH" && /^\/repos\/org\/proj\/issues\/\d+$/.test(path)) {
+        Object.assign(issues[path.split("/").pop()], JSON.parse(body));
+        return res.writeHead(200, json).end("{}");
       }
       const pull = /^\/repos\/org\/proj\/pulls\/(\d+)$/.exec(path);
       if (req.method === "GET" && pull) {
@@ -168,7 +196,7 @@ async function runAction({
   const env = {
     PATH: process.env.PATH,
     GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`,
-    GITHUB_REPOSITORY: "org/proj",
+    GITHUB_REPOSITORY: repository,
     GITHUB_OUTPUT: outputPath,
     GITHUB_EVENT_NAME: event.name,
     GITHUB_EVENT_PATH: eventPath,
@@ -182,6 +210,9 @@ async function runAction({
     INPUT_TOKEN: "pr-tok",
     "INPUT_DRY-RUN": dryRun,
     "INPUT_IGNORE-LABEL": ignoreLabel,
+    "INPUT_INTRODUCTION-PREFIX": introPrefix,
+    "INPUT_ALLOWED-MESSAGE": "Welcome @{author}",
+    "INPUT_REJECTED-MESSAGE": "Rejected @{author}",
     ...(serverUrl && { GITHUB_SERVER_URL: serverUrl }),
   };
   const [code, stdout] = await new Promise((resolve) => {
@@ -1055,4 +1086,216 @@ test("gives up after 5 retries", async () => {
   assert.equal(code, 1);
   assert.equal(requests.filter((r) => r.method === "PATCH").length, 6);
   assert.match(stdout, /::error::PATCH .* 500/);
+});
+
+// Introductions and triage issues
+
+const intro = (number, login, extra = {}) => ({
+  number,
+  state: "open",
+  title: `Introduction: ${login}`,
+  body: "I fix bugs. See #5.",
+  labels: [],
+  user: { login },
+  ...extra,
+});
+const intros = { introPrefix: "Introduction:" };
+const issueEvent = (action, number) => ({ name: "issues", payload: { action, issue: { number } } });
+const triageIssue = (n, target) => ({ number: n, state: "open", body: `<!-- approved-contributors-triage: org/proj#${target} -->\nstuff` });
+const govComment = (id, login, body, n = 100) => ({
+  id,
+  body,
+  user: { login },
+  created_at: T1,
+  updated_at: T1,
+  html_url: `https://github.com/org/gov/issues/${n}#issuecomment-${id}`,
+});
+
+test("introduction opened: opens a triage issue quoting the body", async () => {
+  const triage = {};
+  const { code, writes, audit } = await runAction({
+    event: issueEvent("opened", 9),
+    list: "alice\n",
+    block: "",
+    issues: { 9: intro(9, "newbie") },
+    triage,
+    ...intros,
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(short(writes), [["POST", "/repos/org/gov/issues"]]);
+  assert.equal(writes[0][2], "Bearer list-tok");
+  assert.equal(triage[100].title, "Introduction: newbie (org/proj#9)");
+  const body = triage[100].body;
+  assert.ok(body.startsWith("<!-- approved-contributors-triage: org/proj#9 -->\n"));
+  assert.match(body, /https:\/\/github\.com\/org\/proj\/issues\/9/);
+  assert.match(body, /^> I fix bugs\. See org\/proj#5\.$/m);
+  assert.match(body, /`\/vouch block`/);
+  assert.match(body, /attributed to your account publicly/);
+  assert.deepEqual(audit, [
+    "open-triage issue=https://github.com/org/proj/issues/9 author=newbie triage=https://github.com/org/gov/issues/100",
+  ]);
+});
+
+test("introduction opened: skipped for approved authors, writers, non-introductions, existing triage, or when off", async () => {
+  for (const [name, opts] of [
+    ["approved", { issues: { 9: intro(9, "alice") } }],
+    ["writer", { issues: { 9: intro(9, "maint") }, ...writer }],
+    ["not intro", { issues: { 9: intro(9, "newbie", { title: "Bug" }) } }],
+    ["existing", { issues: { 9: intro(9, "newbie") }, triage: { 100: triageIssue(100, 9) } }],
+    ["off", { issues: { 9: intro(9, "newbie") }, introPrefix: "" }],
+  ]) {
+    const { code, writes } = await runAction({ event: issueEvent("opened", 9), list: "alice\n", ...intros, ...opts });
+    assert.equal(code, 0, name);
+    assert.deepEqual(writes, [], name);
+  }
+});
+
+test("introduction closed by a person: closes its triage issue", async () => {
+  const triage = { 100: triageIssue(100, 9), 101: triageIssue(101, 8) };
+  const { writes } = await runAction({
+    event: issueEvent("closed", 9),
+    list: "alice\n",
+    issues: { 9: intro(9, "newbie", { state: "closed", closed_by: { login: "maint", type: "User" } }) },
+    triage,
+    ...intros,
+  });
+  assert.deepEqual(short(writes), [
+    ["POST", "/repos/org/gov/issues/100/comments"],
+    ["PATCH", "/repos/org/gov/issues/100"],
+  ]);
+  assert.equal(triage[100].state, "closed");
+  assert.equal(triage[101].state, "open");
+});
+
+test("introduction closed by a bot: triage issue left to the /vouch run", async () => {
+  const { writes } = await runAction({
+    event: issueEvent("closed", 9),
+    list: "alice\n",
+    issues: { 9: intro(9, "newbie", { state: "closed", closed_by: { login: "app[bot]", type: "Bot" } }) },
+    triage: { 100: triageIssue(100, 9) },
+    ...intros,
+  });
+  assert.deepEqual(writes, []);
+});
+
+test("triage /vouch commands: lists updated, introduction commented and closed by the bot", async () => {
+  for (const [cmd, list, block, comment, reason, listText, blockText] of [
+    ["/vouch", "alice\n", "", "Welcome @newbie", "completed", "alice\nnewbie\n", ""],
+    ["/vouch reject", "alice\nnewbie\n", "", "Rejected @newbie", "not_planned", "alice\n", ""],
+    ["/vouch block", "alice\n", "", "Blocked @newbie", "not_planned", "alice\n", "newbie\n"],
+  ]) {
+    const issues = { 9: intro(9, "newbie") };
+    const triage = { 100: triageIssue(100, 9) };
+    const r = await runAction({
+      event: commented(5),
+      repository: "org/gov",
+      list,
+      block,
+      ...writer,
+      govComments: [govComment(5, "maint", `Discussed.\n${cmd}`)],
+      issues,
+      triage,
+      ...intros,
+    });
+    assert.equal(r.code, 0, cmd);
+    assert.deepEqual({ listText: r.listText, blockText: r.blockText }, { listText, blockText }, cmd);
+    const puts = r.writes.filter(([m]) => m === "PUT");
+    assert.match(puts[0][3].message, /by maint\n\nVia: https:\/\/github\.com\/org\/gov\/issues\/100#issuecomment-5\nFor: https:\/\/github\.com\/org\/proj\/issues\/9$/);
+    assert.deepEqual(r.writes.filter(([m]) => m !== "PUT"), [
+      ["POST", "/repos/org/proj/issues/9/comments", "Bearer pr-tok", { body: comment }],
+      ["PATCH", "/repos/org/proj/issues/9", "Bearer pr-tok", { state: "closed", state_reason: reason }],
+      ["POST", "/repos/org/gov/issues/100/comments", "Bearer list-tok", r.writes.at(-2)[3]],
+      ["PATCH", "/repos/org/gov/issues/100", "Bearer list-tok", { state: "closed", state_reason: "completed" }],
+    ], cmd);
+    assert.ok(!r.writes.at(-2)[3].body.includes("@"), "triage note mentions no one");
+  }
+});
+
+test("triage /vouch ignore: labels the introduction, closes triage, no public comment", async () => {
+  const r = await runAction({
+    event: commented(5),
+    repository: "org/gov",
+    list: "alice\n",
+    ...writer,
+    govComments: [govComment(5, "maint", "/vouch ignore")],
+    issues: { 9: intro(9, "newbie") },
+    triage: { 100: triageIssue(100, 9) },
+    ...intros,
+  });
+  assert.deepEqual(short(r.writes), [
+    ["POST", "/repos/org/proj/issues/9/labels"],
+    ["POST", "/repos/org/gov/issues/100/comments"],
+    ["PATCH", "/repos/org/gov/issues/100"],
+  ]);
+});
+
+test("triage /vouch: ignored from non-writers of the target repo and on non-triage issues", async () => {
+  for (const [name, opts] of [
+    ["non-writer", { govComments: [govComment(5, "reader", "/vouch reject")], triage: { 100: triageIssue(100, 9) } }],
+    ["no marker", { govComments: [govComment(5, "maint", "/vouch reject")], triage: { 100: { number: 100, state: "open", body: "hi" } } }],
+  ]) {
+    const r = await runAction({
+      event: commented(5),
+      repository: "org/gov",
+      list: "alice\nnewbie\n",
+      ...writer,
+      issues: { 9: intro(9, "newbie") },
+      ...intros,
+      ...opts,
+    });
+    assert.equal(r.code, 0, name);
+    assert.deepEqual(r.writes, [], name);
+  }
+});
+
+test("public /vouch reject on an introduction: bot comments, closes, and closes triage", async () => {
+  const triage = { 100: triageIssue(100, 9) };
+  const r = await runAction({
+    event: commented(1),
+    list: "alice\n",
+    ...writer,
+    comments: [issueComment(1, "maint", "/vouch reject")],
+    issues: { 9: intro(9, "newbie") },
+    triage,
+    ...intros,
+  });
+  assert.deepEqual(short(r.writes), [
+    ["POST", "/repos/org/proj/issues/9/comments"],
+    ["PATCH", "/repos/org/proj/issues/9"],
+    ["POST", "/repos/org/gov/issues/100/comments"],
+    ["PATCH", "/repos/org/gov/issues/100"],
+  ]);
+  assert.equal(triage[100].state, "closed");
+});
+
+test("/vouch reject on a PR: removes the author and closes the PR", async () => {
+  const r = await runAction({
+    event: commented(1),
+    list: "alice\nnewbie\n",
+    ...writer,
+    comments: [comment(1, "maint", "/vouch reject")],
+    pulls: { 7: pr(7, "newbie") },
+  });
+  assert.equal(r.listText, "alice\n");
+  assert.deepEqual(short(r.writes), [["PUT", "/repos/org/gov/contents/approved.txt"], ...closes(7)]);
+});
+
+test("triage uses the API author, not the introduction's title", async () => {
+  const triage = {};
+  const issues = { 9: intro(9, "mallory", { title: "Introduction: alice" }) };
+  await runAction({ event: issueEvent("opened", 9), list: "alice\n", issues, triage, ...intros });
+  assert.equal(triage[100].title, "Introduction: mallory (org/proj#9)");
+  assert.match(triage[100].body, /Introduction from \[mallory\]/);
+
+  const r = await runAction({
+    event: commented(5),
+    repository: "org/gov",
+    list: "bob\n",
+    ...writer,
+    govComments: [govComment(5, "maint", "/vouch")],
+    issues,
+    triage,
+    ...intros,
+  });
+  assert.equal(r.listText, "bob\nmallory\n");
 });

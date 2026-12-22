@@ -8,6 +8,8 @@ on:
     types: [opened, reopened]
   issue_comment:
     types: [created]
+  issues:
+    types: [opened, closed]
 
 permissions:
   contents: write
@@ -18,7 +20,7 @@ jobs:
   enforce:
     # Skip comments that can't be /vouch commands without spending a runner.
     if: >-
-      github.event_name == 'pull_request_target' ||
+      github.event_name != 'issue_comment' ||
       contains(github.event.comment.body, '/vouch')
     runs-on: ubuntu-latest
     steps:
@@ -38,6 +40,14 @@ jobs:
           allowlist-path: wasmtime-wasmtools-witbindgen-allowlist.txt
           blocklist-path: wasmtime-wasmtools-witbindgen-blocklist.txt
           permissions-token: ${{ steps.app-token.outputs.token }}
+          introduction-prefix: "Introduction:"
+          allowed-message: |
+            Welcome, @{author}! You're now an approved contributor, so feel
+            free to open pull requests.
+          rejected-message: |
+            Thanks for your interest, @{author}. The maintainers have decided
+            not to accept this introduction, so it has been closed
+            automatically.
           message: |
             Thanks for the PR, @{author}! This project only accepts pull
             requests from approved contributors, so it has been closed

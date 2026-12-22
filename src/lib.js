@@ -86,3 +86,26 @@ export function nextLink(linkHeader) {
   const m = /<([^>]+)>;\s*rel="next"/.exec(linkHeader ?? "");
   return m ? m[1] : null;
 }
+
+// Hidden marker tying a triage issue in the permissions repo to the
+// introduction issue it tracks.
+export function triageMarker(repo, number) {
+  return `<!-- approved-contributors-triage: ${repo}#${number} -->`;
+}
+
+export function parseTriageMarker(body) {
+  const m = /<!-- approved-contributors-triage: ([\w.-]+\/[\w.-]+)#(\d+) -->/.exec(body ?? "");
+  return m ? { repo: m[1], number: Number(m[2]) } : null;
+}
+
+// Quotes `text` as a markdown blockquote. Bare `#123` references are
+// qualified with `repo`, so they don't resolve to the permissions repo.
+export function quoteIntroduction(text, repo) {
+  const qualified = (text ?? "").replace(/(^|[\s(])#(\d+)\b/g, `$1${repo}#$2`);
+  return qualified
+    .replace(/\r\n/g, "\n")
+    .trim()
+    .split("\n")
+    .map((line) => (line ? `> ${line}` : ">"))
+    .join("\n");
+}

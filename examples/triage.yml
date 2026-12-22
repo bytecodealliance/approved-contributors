@@ -1,0 +1,49 @@
+# Copy to .github/workflows/ in permissions-repo (e.g.
+# bytecodealliance/contributor-permissions). It carries out /vouch commands
+# commented on triage issues there, on the introductions they track. Keep the
+# inputs in sync with the protected repositories' workflow.
+name: Approved Contributors Triage
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  triage:
+    if: contains(github.event.comment.body, '/vouch')
+    runs-on: ubuntu-latest
+    steps:
+      # One token for this repo and every protected repo: it comments on,
+      # labels, and closes introductions, and checks the commenter's write
+      # access to them.
+      - id: app-token
+        uses: actions/create-github-app-token@v3.4.0
+        with:
+          client-id: ${{ vars.APPROVED_CONTRIBUTORS_APP_ID }}
+          private-key: ${{ secrets.APPROVED_CONTRIBUTORS_APP_KEY }}
+          owner: bytecodealliance
+          repositories: contributor-permissions,wasmtime,wasm-tools,wit-bindgen
+      - uses: bytecodealliance/approved-contributors@v0.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          permissions-repo: bytecodealliance/contributor-permissions
+          allowlist-path: wasmtime-wasmtools-witbindgen-allowlist.txt
+          blocklist-path: wasmtime-wasmtools-witbindgen-blocklist.txt
+          introduction-prefix: "Introduction:"
+          allowed-message: |
+            Welcome, @{author}! You're now an approved contributor, so feel
+            free to open pull requests.
+          rejected-message: |
+            Thanks for your interest, @{author}. The maintainers have decided
+            not to accept this introduction, so it has been closed
+            automatically.
+          message: |
+            Thanks for the PR, @{author}! This project only accepts pull
+            requests from approved contributors, so it has been closed
+            automatically. Please open an issue to discuss your change first.
+          blocked-message: |
+            @{author} is not permitted to contribute to this project, so this
+            pull request has been closed automatically.

@@ -56,7 +56,8 @@ const commented = (id) => ({ name: "issue_comment", payload: { action: "created"
 //   issues:      issue number -> issue object for GET /issues/:n
 //   permissions: login -> repo permission (absent: 404)
 //   comments:    comment id -> comment for GET /issues/comments/:id; also
-//                served per PR for GET /issues/:n/comments
+//                served per PR or issue for GET /issues/:n/comments, and
+//                comments the action posts are appended
 //   events:      PR number -> issue events for GET /issues/:n/events
 //   conflicts:   number of list PUTs that get a 409 (after a concurrent edit)
 //   fail:        "METHOD /path" requests that always get a 500
@@ -84,6 +85,7 @@ async function runAction({
   introPrefix = "",
   triage = {},
   govComments = [],
+  env: extraEnv = {},
 }) {
   const requests = [];
   const files = {
@@ -129,8 +131,9 @@ async function runAction({
           triage[n] = { number: n, state: "open", ...JSON.parse(body) };
           return res.writeHead(201, json).end(JSON.stringify({ html_url: `https://github.com/org/gov/issues/${n}` }));
         }
-        const open = Object.values(triage).filter((t) => t.state === "open");
-        return res.writeHead(200, json).end(JSON.stringify(open));
+        const state = url.searchParams.get("state") ?? "open";
+        const listed = Object.values(triage).filter((t) => state === "all" || t.state === state);
+        return res.writeHead(200, json).end(JSON.stringify(listed));
       }
       const gov = /^\/repos\/org\/gov\/issues\/(\d+)$/.exec(path);
       if (gov) {
@@ -175,11 +178,20 @@ async function runAction({
       }
       const onPr = /^\/repos\/org\/proj\/issues\/(\d+)\/comments$/.exec(path);
       if (req.method === "GET" && onPr) {
-        const mine = comments.filter((c) => c.html_url.includes(`/pull/${onPr[1]}#`));
+        const n = onPr[1];
+        const mine = comments.filter((c) => c.html_url.includes(`/pull/${n}#`) || c.html_url.includes(`/issues/${n}#`));
         return res.writeHead(200, json).end(JSON.stringify(mine));
       }
       if (req.method === "POST" && onPr) {
-        const html_url = `https://github.com/org/proj/pull/${onPr[1]}#issuecomment-c${onPr[1]}`;
+        const n = onPr[1];
+        const html_url = `https://github.com/org/proj/${pulls[n] ? "pull" : "issues"}/${n}#issuecomment-c${n}`;
+        // Kept, so later runs sharing `comments` see what the bot posted.
+        comments.push({
+          ...JSON.parse(body),
+          html_url,
+          user: { login: "approved-contributors[bot]", type: "Bot" },
+          created_at: new Date().toISOString(),
+        });
         return res.writeHead(201, json).end(JSON.stringify({ html_url }));
       }
       res.writeHead(200, json).end("{}");
@@ -211,9 +223,11 @@ async function runAction({
     "INPUT_DRY-RUN": dryRun,
     "INPUT_IGNORE-LABEL": ignoreLabel,
     "INPUT_INTRODUCTION-PREFIX": introPrefix,
-    "INPUT_ALLOWED-MESSAGE": "Welcome @{author}",
-    "INPUT_REJECTED-MESSAGE": "Rejected @{author}",
+    "INPUT_INTRODUCTION-ALLOWED-MESSAGE": repository === "org/gov" ? "Welcome @{author}" : "",
+    "INPUT_INTRODUCTION-REJECTED-MESSAGE": repository === "org/gov" ? "Rejected @{author}" : "",
+    "INPUT_INTRODUCTION-BLOCKED-MESSAGE": repository === "org/gov" ? "Intro blocked @{author}" : "",
     ...(serverUrl && { GITHUB_SERVER_URL: serverUrl }),
+    ...extraEnv,
   };
   const [code, stdout] = await new Promise((resolve) => {
     execFile(process.execPath, [MAIN], { env }, (err, out) => resolve([err ? err.code : 0, out]));
@@ -1150,21 +1164,109 @@ test("introduction opened: skipped for approved authors, writers, non-introducti
   }
 });
 
-test("introduction closed by a person: closes its triage issue", async () => {
+test("introduction closed by a person: closes its triage issue, citing the close event", async () => {
   const triage = { 100: triageIssue(100, 9), 101: triageIssue(101, 8) };
+  const { writes, audit } = await runAction({
+    event: issueEvent("closed", 9),
+    list: "alice\n",
+    issues: {
+      9: intro(9, "newbie", { state: "closed", state_reason: "not_planned", closed_by: { login: "maint", type: "User" } }),
+    },
+    events: {
+      9: [
+        { id: 50, event: "closed", actor: { login: "other" } },
+        { id: 51, event: "reopened", actor: { login: "other" } },
+        { id: 55, event: "closed", actor: { login: "maint" } },
+      ],
+    },
+    triage,
+    ...intros,
+  });
+  assert.deepEqual(writes, [
+    [
+      "POST",
+      "/repos/org/gov/issues/100/comments",
+      "Bearer list-tok",
+      { body: "org/proj#9 was closed by maint as not planned: https://github.com/org/proj/issues/9#event-55" },
+    ],
+    ["PATCH", "/repos/org/gov/issues/100", "Bearer list-tok", { state: "closed", state_reason: "completed" }],
+  ]);
+  assert.equal(triage[100].state, "closed");
+  assert.equal(triage[101].state, "open");
+  assert.deepEqual(audit, ["close-triage triage=https://github.com/org/gov/issues/100"]);
+});
+
+test("introduction closed, event not listed yet: cites the issue and closed_by", async () => {
   const { writes } = await runAction({
     event: issueEvent("closed", 9),
     list: "alice\n",
     issues: { 9: intro(9, "newbie", { state: "closed", closed_by: { login: "maint", type: "User" } }) },
+    triage: { 100: triageIssue(100, 9) },
+    ...intros,
+  });
+  assert.equal(writes[0][3].body, "org/proj#9 was closed by maint: https://github.com/org/proj/issues/9");
+});
+
+test("introduction reopened: reopens its latest triage issue, citing the reopen event", async () => {
+  const triage = { 100: { ...triageIssue(100, 9), state: "closed" } };
+  const { writes, audit } = await runAction({
+    event: issueEvent("reopened", 9),
+    list: "alice\n",
+    issues: { 9: intro(9, "newbie") },
+    events: { 9: [{ id: 55, event: "closed", actor: { login: "maint" } }, { id: 77, event: "reopened", actor: { login: "maint" } }] },
     triage,
     ...intros,
   });
-  assert.deepEqual(short(writes), [
-    ["POST", "/repos/org/gov/issues/100/comments"],
-    ["PATCH", "/repos/org/gov/issues/100"],
+  assert.deepEqual(writes, [
+    [
+      "POST",
+      "/repos/org/gov/issues/100/comments",
+      "Bearer list-tok",
+      { body: "org/proj#9 was reopened by maint: https://github.com/org/proj/issues/9#event-77" },
+    ],
+    ["PATCH", "/repos/org/gov/issues/100", "Bearer list-tok", { state: "open" }],
   ]);
-  assert.equal(triage[100].state, "closed");
-  assert.equal(triage[101].state, "open");
+  assert.equal(triage[100].state, "open");
+  assert.deepEqual(audit, ["reopen-triage triage=https://github.com/org/gov/issues/100"]);
+});
+
+test("introduction reopened without a triage issue: opens one, unless the author is approved", async () => {
+  const triage = {};
+  const r = await runAction({
+    event: issueEvent("reopened", 9),
+    list: "alice\n",
+    issues: { 9: intro(9, "newbie") },
+    triage,
+    ...intros,
+  });
+  assert.deepEqual(short(r.writes), [["POST", "/repos/org/gov/issues"]]);
+  assert.equal(triage[100].title, "Introduction: newbie (org/proj#9)");
+
+  const approved = await runAction({
+    event: issueEvent("reopened", 9),
+    list: "alice\n",
+    issues: { 9: intro(9, "alice") },
+    ...intros,
+  });
+  assert.deepEqual(approved.writes, []);
+});
+
+test("introduction reopened: nothing if its triage issue is open, or it isn't an introduction", async () => {
+  for (const [name, issue] of [
+    ["already open", intro(9, "newbie")],
+    ["not intro", intro(9, "newbie", { title: "Bug" })],
+    ["closed again", intro(9, "newbie", { state: "closed" })],
+  ]) {
+    const { code, writes } = await runAction({
+      event: issueEvent("reopened", 9),
+      list: "alice\n",
+      issues: { 9: issue },
+      triage: { 100: triageIssue(100, 9) },
+      ...intros,
+    });
+    assert.equal(code, 0, name);
+    assert.deepEqual(writes, [], name);
+  }
 });
 
 test("introduction closed by a bot: triage issue left to the /vouch run", async () => {
@@ -1182,7 +1284,7 @@ test("triage /vouch commands: lists updated, introduction commented and closed b
   for (const [cmd, list, block, comment, reason, listText, blockText] of [
     ["/vouch", "alice\n", "", "Welcome @newbie", "completed", "alice\nnewbie\n", ""],
     ["/vouch reject", "alice\nnewbie\n", "", "Rejected @newbie", "not_planned", "alice\n", ""],
-    ["/vouch block", "alice\n", "", "Blocked @newbie", "not_planned", "alice\n", "newbie\n"],
+    ["/vouch block", "alice\n", "", "Intro blocked @newbie", "not_planned", "alice\n", "newbie\n"],
   ]) {
     const issues = { 9: intro(9, "newbie") };
     const triage = { 100: triageIssue(100, 9) };
@@ -1248,24 +1350,142 @@ test("triage /vouch: ignored from non-writers of the target repo and on non-tria
   }
 });
 
-test("public /vouch reject on an introduction: bot comments, closes, and closes triage", async () => {
-  const triage = { 100: triageIssue(100, 9) };
+test("public /vouch on an introduction: forwarded to the permissions repo, nothing else", async () => {
   const r = await runAction({
     event: commented(1),
     list: "alice\n",
     ...writer,
     comments: [issueComment(1, "maint", "/vouch reject")],
     issues: { 9: intro(9, "newbie") },
+    triage: { 100: triageIssue(100, 9) },
+    ...intros,
+  });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.writes, [
+    [
+      "POST",
+      "/repos/org/gov/dispatches",
+      "Bearer list-tok",
+      { event_type: "approved-contributors-vouch", client_payload: { repository: "org/proj", comment_id: 1 } },
+    ],
+  ]);
+  assert.ok(!r.requests.some((q) => q.url.includes("/contents/")), "lists not read");
+  assert.deepEqual(r.audit, [
+    "forward issue=https://github.com/org/proj/issues/9 via=https://github.com/org/proj/issues/9#issuecomment-1 to=org/gov",
+  ]);
+});
+
+test("public /vouch on an introduction from a non-writer: not forwarded", async () => {
+  const r = await runAction({
+    event: commented(1),
+    list: "alice\n",
+    ...writer,
+    comments: [issueComment(1, "mallory", "/vouch")],
+    issues: { 9: intro(9, "newbie") },
+    ...intros,
+  });
+  assert.deepEqual(r.writes, []);
+});
+
+const forwardedEvent = (client_payload) => ({
+  name: "repository_dispatch",
+  payload: { action: "approved-contributors-vouch", client_payload },
+});
+
+test("forwarded /vouch: carried out on the introduction by the permissions repo", async () => {
+  const triage = { 100: triageIssue(100, 9) };
+  const r = await runAction({
+    event: forwardedEvent({ repository: "org/proj", comment_id: 1 }),
+    repository: "org/gov",
+    list: "alice\nnewbie\n",
+    ...writer,
+    comments: [issueComment(1, "maint", "/vouch reject")],
+    issues: { 9: intro(9, "newbie") },
     triage,
     ...intros,
   });
-  assert.deepEqual(short(r.writes), [
-    ["POST", "/repos/org/proj/issues/9/comments"],
-    ["PATCH", "/repos/org/proj/issues/9"],
-    ["POST", "/repos/org/gov/issues/100/comments"],
-    ["PATCH", "/repos/org/gov/issues/100"],
+  assert.equal(r.code, 0);
+  assert.equal(r.listText, "alice\n");
+  assert.equal(r.requests[0].url, "/repos/org/proj/issues/comments/1");
+  const put = r.writes.find(([m]) => m === "PUT");
+  assert.equal(put[3].message, "reject newbie by maint\n\nVia: https://github.com/org/proj/issues/9#issuecomment-1");
+  assert.deepEqual(r.writes.filter(([m]) => m !== "PUT").slice(0, 2), [
+    ["POST", "/repos/org/proj/issues/9/comments", "Bearer pr-tok", { body: "Rejected @newbie" }],
+    ["PATCH", "/repos/org/proj/issues/9", "Bearer pr-tok", { state: "closed", state_reason: "not_planned" }],
   ]);
+  const note = r.writes.find(([m, u]) => m === "POST" && u === "/repos/org/gov/issues/100/comments");
+  assert.equal(
+    note[3].body,
+    "`/vouch reject` for newbie by maint, carried out on https://github.com/org/proj/issues/9.\n\n" +
+      "Via: https://github.com/org/proj/issues/9#issuecomment-1",
+  );
   assert.equal(triage[100].state, "closed");
+});
+
+test("forwarded /vouch: ignored for non-writers and non-introductions", async () => {
+  for (const [name, c, issues] of [
+    ["non-writer", issueComment(1, "mallory", "/vouch reject"), { 9: intro(9, "newbie") }],
+    ["not intro", issueComment(1, "maint", "/vouch reject"), { 9: intro(9, "newbie", { title: "Bug" }) }],
+  ]) {
+    const r = await runAction({
+      event: forwardedEvent({ repository: "org/proj", comment_id: 1 }),
+      repository: "org/gov",
+      list: "alice\nnewbie\n",
+      ...writer,
+      comments: [c],
+      issues,
+      ...intros,
+    });
+    assert.equal(r.code, 0, name);
+    assert.deepEqual(r.writes, [], name);
+  }
+});
+
+test("forwarded /vouch: malformed payload fails", async () => {
+  for (const payload of [{ repository: "nope", comment_id: 1 }, { repository: "org/proj", comment_id: "1/../x" }]) {
+    const r = await runAction({
+      event: forwardedEvent(payload),
+      repository: "org/gov",
+      list: "alice\n",
+      ...writer,
+      ...intros,
+    });
+    assert.equal(r.code, 1, JSON.stringify(payload));
+    assert.deepEqual(r.writes, []);
+  }
+});
+
+test("inputs: each message is required only where it is used, and warned about elsewhere", async () => {
+  const gov = { event: commented(5), repository: "org/gov", list: "alice\n", ...intros };
+  let r = await runAction({ ...gov, introPrefix: "" });
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /introduction-prefix is required/);
+
+  r = await runAction({ ...gov, env: { "INPUT_INTRODUCTION-ALLOWED-MESSAGE": "" } });
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /introduction-allowed-message/);
+
+  r = await runAction({ ...gov, block: "", env: { "INPUT_INTRODUCTION-BLOCKED-MESSAGE": "" } });
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /introduction-blocked-message/);
+
+  r = await runAction({ ...gov, env: { INPUT_MESSAGE: "", "INPUT_BLOCKED-MESSAGE": "" } });
+  assert.doesNotMatch(r.stdout, /::warning::|::error::/);
+  r = await runAction(gov);
+  assert.match(r.stdout, /::warning::Input message is ignored: only used outside org\/gov/);
+
+  r = await runAction({ event: opened(1), pulls: { 1: pr(1, "alice") }, list: "alice\n", env: { INPUT_MESSAGE: "" } });
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /Input required and not supplied: message/);
+
+  r = await runAction({
+    event: opened(1),
+    pulls: { 1: pr(1, "alice") },
+    list: "alice\n",
+    env: { "INPUT_INTRODUCTION-REJECTED-MESSAGE": "x" },
+  });
+  assert.equal(r.code, 0);
+  assert.match(r.stdout, /::warning::Input introduction-rejected-message is ignored: only used in org\/gov/);
 });
 
 test("/vouch reject on a PR: removes the author and closes the PR", async () => {
@@ -1298,4 +1518,443 @@ test("triage uses the API author, not the introduction's title", async () => {
     ...intros,
   });
   assert.equal(r.listText, "bob\nmallory\n");
+});
+
+// Scenarios: /vouch block on an introduction, end to end across runs. Runs in
+// org/gov are configured like examples/triage.yml: one token, and no pull
+// request messages.
+const permsRepoRun = {
+  repository: "org/gov",
+  permissionsToken: "",
+  env: { INPUT_MESSAGE: "", "INPUT_BLOCKED-MESSAGE": "" },
+};
+const outline = (writes) => writes.map(([m, u, a, b]) => [m, u, a, m === "PUT" ? b.message : b]);
+const closedByBot = { login: "approved-contributors[bot]", type: "Bot" };
+const introUrl = "https://github.com/org/proj/issues/9";
+
+test("scenario: /vouch block commented on the introduction", async () => {
+  const issues = { 9: intro(9, "newbie") };
+  const triage = { 100: triageIssue(100, 9) };
+  const vouch = issueComment(1, "maint", "Not a fit for this project.\n\n/vouch block");
+  const shared = { ...writer, ...intros, issues, triage, comments: [vouch], list: "alice\n" };
+
+  // The protected repo's run only forwards the comment's ID.
+  const fwd = await runAction({ ...shared, event: commented(1), block: "" });
+  assert.equal(fwd.code, 0);
+  assert.equal(fwd.writes.length, 1);
+  const [method, url, auth, dispatched] = fwd.writes[0];
+  assert.deepEqual([method, url, auth], ["POST", "/repos/org/gov/dispatches", "Bearer list-tok"]);
+  assert.deepEqual(dispatched, {
+    event_type: "approved-contributors-vouch",
+    client_payload: { repository: "org/proj", comment_id: 1 },
+  });
+  assert.ok(!fwd.requests.some((q) => q.url.includes("/contents/")), "lists untouched");
+  assert.equal(issues[9].state, "open");
+
+  // The permissions repo's run receives exactly that dispatch and carries it out.
+  const run = await runAction({
+    ...shared,
+    ...permsRepoRun,
+    event: {
+      name: "repository_dispatch",
+      payload: { action: dispatched.event_type, client_payload: dispatched.client_payload },
+    },
+    block: "",
+  });
+  assert.equal(run.code, 0);
+  assert.doesNotMatch(run.stdout, /::warning::/);
+  assert.equal(run.listText, "alice\n");
+  assert.equal(run.blockText, "newbie\n");
+  const via = `${introUrl}#issuecomment-1`;
+  assert.deepEqual(outline(run.writes), [
+    ["PUT", "/repos/org/gov/contents/blocked.txt", "Bearer pr-tok", `block newbie by maint\n\nVia: ${via}`],
+    ["POST", "/repos/org/proj/issues/9/comments", "Bearer pr-tok", { body: "Intro blocked @newbie" }],
+    ["PATCH", "/repos/org/proj/issues/9", "Bearer pr-tok", { state: "closed", state_reason: "not_planned" }],
+    [
+      "POST",
+      "/repos/org/gov/issues/100/comments",
+      "Bearer pr-tok",
+      { body: `\`/vouch block\` for newbie by maint, carried out on ${introUrl}.\n\nVia: ${via}` },
+    ],
+    ["PATCH", "/repos/org/gov/issues/100", "Bearer pr-tok", { state: "closed", state_reason: "completed" }],
+  ]);
+  assert.deepEqual(
+    run.audit.map((a) => a.split(" ")[0]),
+    ["commit", "comment", "close", "close-triage"],
+  );
+  assert.ok(!run.requests.some((q) => q.url.includes("/pulls")), "their open PRs untouched");
+  assert.equal(issues[9].state, "closed");
+  assert.equal(triage[100].state, "closed");
+
+  // GitHub records the bot as the closer, so the protected repo's
+  // issues.closed run leaves the triage issue alone.
+  issues[9].closed_by = closedByBot;
+  const closed = await runAction({ ...shared, event: issueEvent("closed", 9), block: run.blockText });
+  assert.equal(closed.code, 0);
+  assert.deepEqual(closed.writes, []);
+
+  // Their next PR is closed with the pull request blocked-message.
+  const next = await runAction({ event: opened(3), pulls: { 3: pr(3, "newbie") }, list: "alice\n", block: run.blockText });
+  assert.deepEqual(outline(next.writes), [
+    ["POST", "/repos/org/proj/issues/3/comments", "Bearer pr-tok", { body: "Blocked @newbie" }],
+    ["PATCH", "/repos/org/proj/pulls/3", "Bearer pr-tok", { state: "closed" }],
+  ]);
+});
+
+test("scenario: /vouch block on an introduction is not forwarded if edited or from a non-writer", async () => {
+  for (const [name, c] of [
+    ["non-writer", issueComment(1, "mallory", "/vouch block")],
+    ["edited", issueComment(1, "maint", "/vouch block", 9, { updated_at: "2026-11-16T10:06:00Z" })],
+  ]) {
+    const r = await runAction({
+      ...writer,
+      ...intros,
+      event: commented(1),
+      list: "alice\n",
+      block: "",
+      comments: [c],
+      issues: { 9: intro(9, "newbie") },
+    });
+    assert.equal(r.code, 0, name);
+    assert.deepEqual(r.writes, [], name);
+  }
+});
+
+test("scenario: /vouch block on an ordinary issue is applied in place, not forwarded", async () => {
+  const issues = { 9: intro(9, "newbie", { title: "Bug in the frobnicator" }) };
+  const r = await runAction({
+    ...writer,
+    ...intros,
+    event: commented(1),
+    list: "alice\n",
+    block: "",
+    comments: [issueComment(1, "maint", "/vouch block")],
+    issues,
+  });
+  assert.equal(r.code, 0);
+  assert.equal(r.blockText, "newbie\n");
+  assert.deepEqual(short(r.writes), [["PUT", "/repos/org/gov/contents/blocked.txt"]]);
+  assert.equal(issues[9].state, "open");
+});
+
+test("scenario: /vouch block commented on the triage issue", async () => {
+  const issues = { 9: intro(9, "newbie") };
+  const triage = { 100: triageIssue(100, 9) };
+  const run = await runAction({
+    ...writer,
+    ...intros,
+    ...permsRepoRun,
+    event: commented(5),
+    list: "alice\n",
+    block: "",
+    issues,
+    triage,
+    govComments: [govComment(5, "maint", "Spam account.\n\n/vouch block")],
+  });
+  assert.equal(run.code, 0);
+  assert.doesNotMatch(run.stdout, /::warning::/);
+  // The comment and triage issue come from the permissions repo; write access
+  // is checked on the introduction's repository.
+  assert.deepEqual(
+    run.requests.slice(0, 3).map((q) => q.url),
+    [
+      "/repos/org/gov/issues/comments/5",
+      "/repos/org/gov/issues/100",
+      "/repos/org/proj/collaborators/maint/permission",
+    ],
+  );
+  assert.equal(run.listText, "alice\n");
+  assert.equal(run.blockText, "newbie\n");
+  const via = "https://github.com/org/gov/issues/100#issuecomment-5";
+  assert.deepEqual(outline(run.writes), [
+    ["PUT", "/repos/org/gov/contents/blocked.txt", "Bearer pr-tok", `block newbie by maint\n\nVia: ${via}\nFor: ${introUrl}`],
+    ["POST", "/repos/org/proj/issues/9/comments", "Bearer pr-tok", { body: "Intro blocked @newbie" }],
+    ["PATCH", "/repos/org/proj/issues/9", "Bearer pr-tok", { state: "closed", state_reason: "not_planned" }],
+    [
+      "POST",
+      "/repos/org/gov/issues/100/comments",
+      "Bearer pr-tok",
+      { body: `\`/vouch block\` for newbie by maint, carried out on ${introUrl}.\n\nVia: ${via}` },
+    ],
+    ["PATCH", "/repos/org/gov/issues/100", "Bearer pr-tok", { state: "closed", state_reason: "completed" }],
+  ]);
+  // Nothing written to the introduction's repository names the maintainer,
+  // repeats their comment, or points at the permissions repo.
+  for (const [, u, , b] of run.writes.filter(([, u]) => u.startsWith("/repos/org/proj/"))) {
+    assert.doesNotMatch(JSON.stringify(b), /maint|Spam|org\/gov/, u);
+  }
+  assert.ok(!run.requests.some((q) => q.url.includes("/pulls")), "their open PRs untouched");
+
+  issues[9].closed_by = closedByBot;
+  const closed = await runAction({
+    ...writer,
+    ...intros,
+    event: issueEvent("closed", 9),
+    list: "alice\n",
+    block: run.blockText,
+    issues,
+    triage,
+  });
+  assert.equal(closed.code, 0);
+  assert.deepEqual(closed.writes, []);
+});
+
+test("scenario: triage /vouch block for an already-blocked author: no commit, still carried out", async () => {
+  const issues = { 9: intro(9, "newbie") };
+  const triage = { 100: triageIssue(100, 9) };
+  const r = await runAction({
+    ...writer,
+    ...intros,
+    ...permsRepoRun,
+    event: commented(5),
+    list: "alice\n",
+    block: "newbie\n",
+    issues,
+    triage,
+    govComments: [govComment(5, "maint", "/vouch block")],
+  });
+  assert.equal(r.code, 0);
+  assert.deepEqual(short(r.writes), [
+    ["POST", "/repos/org/proj/issues/9/comments"],
+    ["PATCH", "/repos/org/proj/issues/9"],
+    ["POST", "/repos/org/gov/issues/100/comments"],
+    ["PATCH", "/repos/org/gov/issues/100"],
+  ]);
+});
+
+test("scenario: triage /vouch block that fails partway leaves triage open; a rerun finishes without a second commit", async () => {
+  const issues = { 9: intro(9, "newbie") };
+  const triage = { 100: triageIssue(100, 9) };
+  const base = {
+    ...writer,
+    ...intros,
+    ...permsRepoRun,
+    event: commented(5),
+    list: "alice\n",
+    issues,
+    triage,
+    govComments: [govComment(5, "maint", "/vouch block")],
+  };
+  const failed = await runAction({ ...base, block: "", fail: ["POST /repos/org/proj/issues/9/comments"] });
+  assert.equal(failed.code, 1);
+  assert.equal(failed.blockText, "newbie\n");
+  assert.equal(issues[9].state, "open");
+  assert.equal(triage[100].state, "open");
+
+  const rerun = await runAction({ ...base, block: failed.blockText });
+  assert.equal(rerun.code, 0);
+  assert.deepEqual(short(rerun.writes), [
+    ["POST", "/repos/org/proj/issues/9/comments"],
+    ["PATCH", "/repos/org/proj/issues/9"],
+    ["POST", "/repos/org/gov/issues/100/comments"],
+    ["PATCH", "/repos/org/gov/issues/100"],
+  ]);
+  assert.equal(issues[9].state, "closed");
+  assert.equal(triage[100].state, "closed");
+});
+
+test("scenario: ignored triage /vouch block posts nothing anywhere", async () => {
+  for (const [name, opts] of [
+    ["no write access to the introduction's repo", { permissions: { maint: "read" } }],
+    ["edited", { govComments: [{ ...govComment(5, "maint", "/vouch block"), updated_at: "2026-11-16T10:06:00Z" }] }],
+  ]) {
+    const triage = { 100: triageIssue(100, 9) };
+    const r = await runAction({
+      ...writer,
+      ...intros,
+      ...permsRepoRun,
+      event: commented(5),
+      list: "alice\n",
+      block: "",
+      issues: { 9: intro(9, "newbie") },
+      triage,
+      govComments: [govComment(5, "maint", "/vouch block")],
+      ...opts,
+    });
+    assert.equal(r.code, 0, name);
+    assert.deepEqual(r.writes, [], name);
+    assert.equal(triage[100].state, "open", name);
+  }
+});
+
+test("scenario: triage /vouch block on a retitled introduction only changes the blocklist", async () => {
+  const issues = { 9: intro(9, "newbie", { title: "Retitled" }) };
+  const triage = { 100: triageIssue(100, 9) };
+  const r = await runAction({
+    ...writer,
+    ...intros,
+    ...permsRepoRun,
+    event: commented(5),
+    list: "alice\n",
+    block: "",
+    issues,
+    triage,
+    govComments: [govComment(5, "maint", "/vouch block")],
+  });
+  assert.equal(r.code, 0);
+  assert.equal(r.blockText, "newbie\n");
+  assert.deepEqual(short(r.writes), [["PUT", "/repos/org/gov/contents/blocked.txt"]]);
+  assert.equal(issues[9].state, "open");
+  assert.equal(triage[100].state, "open");
+});
+
+// Carries out a /vouch comment on introduction #9 the way it arrives in
+// production: commented on #9 and forwarded by the protected repo's run, or
+// commented on triage issue #100. Returns the permissions repo's run.
+async function vouchOnIntroduction(where, body, { list, block = "", issues, triage }) {
+  const shared = { ...writer, ...intros, list, block, issues, triage };
+  if (where === "introduction") {
+    const c = issueComment(1, "maint", body);
+    const fwd = await runAction({ ...shared, event: commented(1), comments: [c] });
+    assert.deepEqual(short(fwd.writes), [["POST", "/repos/org/gov/dispatches"]]);
+    const { event_type, client_payload } = fwd.writes[0][3];
+    const run = await runAction({
+      ...shared,
+      ...permsRepoRun,
+      event: { name: "repository_dispatch", payload: { action: event_type, client_payload } },
+      comments: [c],
+    });
+    return { run, via: `${introUrl}#issuecomment-1`, forLine: "" };
+  }
+  const run = await runAction({
+    ...shared,
+    ...permsRepoRun,
+    event: commented(5),
+    govComments: [govComment(5, "maint", body)],
+  });
+  return { run, via: "https://github.com/org/gov/issues/100#issuecomment-5", forLine: `\nFor: ${introUrl}` };
+}
+
+const introOutcomes = [
+  // [comment, allowlist before, allowlist after, list commit, public comment, close reason, triage note's command, next PR closed]
+  ["/vouch", "alice\n", "alice\nnewbie\n", "allow", "Welcome @newbie", "completed", "allow", false],
+  ["/vouch allow", "alice\n", "alice\nnewbie\n", "allow", "Welcome @newbie", "completed", "allow", false],
+  ["/vouch reject", "alice\nnewbie\n", "alice\n", "reject", "Rejected @newbie", "not_planned", "reject", true],
+  ["/vouch ignore", "alice\n", "alice\n", null, null, null, "ignore", true],
+];
+
+for (const where of ["introduction", "triage"]) {
+  for (const [body, list, listAfter, commit, comment, reason, settled, nextClosed] of introOutcomes) {
+    test(`scenario: ${body} commented on the ${where} issue`, async () => {
+      const issues = { 9: intro(9, "newbie") };
+      const triage = { 100: triageIssue(100, 9) };
+      const { run, via, forLine } = await vouchOnIntroduction(where, `Discussed.\n\n${body}`, { list, issues, triage });
+      assert.equal(run.code, 0);
+      assert.doesNotMatch(run.stdout, /::warning::/);
+      assert.equal(run.listText, listAfter);
+      assert.equal(run.blockText, "");
+      assert.deepEqual(outline(run.writes), [
+        ...(commit
+          ? [["PUT", "/repos/org/gov/contents/approved.txt", "Bearer pr-tok", `${commit} newbie by maint\n\nVia: ${via}${forLine}`]]
+          : []),
+        ...(comment
+          ? [
+              ["POST", "/repos/org/proj/issues/9/comments", "Bearer pr-tok", { body: comment }],
+              ["PATCH", "/repos/org/proj/issues/9", "Bearer pr-tok", { state: "closed", state_reason: reason }],
+            ]
+          : [["POST", "/repos/org/proj/issues/9/labels", "Bearer pr-tok", { labels: ["vouch-ignore"] }]]),
+        [
+          "POST",
+          "/repos/org/gov/issues/100/comments",
+          "Bearer pr-tok",
+          { body: `\`/vouch ${settled}\` for newbie by maint, carried out on ${introUrl}.\n\nVia: ${via}` },
+        ],
+        ["PATCH", "/repos/org/gov/issues/100", "Bearer pr-tok", { state: "closed", state_reason: "completed" }],
+      ]);
+      if (where === "triage") {
+        for (const [, u, , b] of run.writes.filter(([, u]) => u.startsWith("/repos/org/proj/"))) {
+          assert.doesNotMatch(JSON.stringify(b), /maint|Discussed|org\/gov/, u);
+        }
+      }
+      assert.equal(triage[100].state, "closed");
+      assert.equal(issues[9].state, comment ? "closed" : "open");
+
+      if (comment) {
+        issues[9].closed_by = closedByBot;
+        const closed = await runAction({ ...writer, ...intros, event: issueEvent("closed", 9), list: listAfter, block: "", issues, triage });
+        assert.equal(closed.code, 0);
+        assert.deepEqual(closed.writes, []);
+      }
+
+      const next = await runAction({ event: opened(3), pulls: { 3: pr(3, "newbie") }, list: listAfter, block: "" });
+      assert.deepEqual(short(next.writes), nextClosed ? closes(3) : []);
+      if (nextClosed) assert.equal(next.writes[0][3].body, "Sorry @newbie");
+    });
+  }
+}
+
+test("scenario: a rerun after failing to close the introduction doesn't post the message twice", async () => {
+  const issues = { 9: intro(9, "newbie") };
+  const triage = { 100: triageIssue(100, 9) };
+  const comments = [];
+  const base = {
+    ...writer,
+    ...intros,
+    ...permsRepoRun,
+    event: commented(5),
+    list: "alice\nnewbie\n",
+    block: "",
+    issues,
+    triage,
+    comments,
+    govComments: [govComment(5, "maint", "/vouch reject")],
+  };
+  const failed = await runAction({ ...base, fail: ["PATCH /repos/org/proj/issues/9"] });
+  assert.equal(failed.code, 1);
+  assert.equal(failed.listText, "alice\n");
+  assert.deepEqual(comments.map((c) => c.body), ["Rejected @newbie"]);
+  assert.equal(issues[9].state, "open");
+  assert.equal(triage[100].state, "open");
+
+  const rerun = await runAction({ ...base, list: failed.listText });
+  assert.equal(rerun.code, 0);
+  assert.deepEqual(short(rerun.writes), [
+    ["PATCH", "/repos/org/proj/issues/9"],
+    ["POST", "/repos/org/gov/issues/100/comments"],
+    ["PATCH", "/repos/org/gov/issues/100"],
+  ]);
+  assert.match(rerun.stdout, /Not posting the message again: https:\/\/github\.com\/org\/proj\/issues\/9#issuecomment-c9 already has it/);
+  assert.deepEqual(comments.map((c) => c.body), ["Rejected @newbie"]);
+  assert.equal(issues[9].state, "closed");
+  assert.equal(triage[100].state, "closed");
+});
+
+test("scenario: deciding again after the introduction is reopened posts the message again", async () => {
+  const earlierBot = {
+    id: 40,
+    body: "Rejected @newbie",
+    user: { login: "approved-contributors[bot]", type: "Bot" },
+    created_at: T0,
+    html_url: "https://github.com/org/proj/issues/9#issuecomment-40",
+  };
+  const sameTextByPerson = {
+    ...earlierBot,
+    id: 41,
+    user: { login: "someone", type: "User" },
+    created_at: "2026-11-16T10:10:00Z",
+    html_url: "https://github.com/org/proj/issues/9#issuecomment-41",
+  };
+  const comments = [earlierBot, sameTextByPerson];
+  const triage = { 100: triageIssue(100, 9) };
+  const r = await runAction({
+    ...writer,
+    ...intros,
+    ...permsRepoRun,
+    event: commented(5),
+    list: "alice\n",
+    block: "",
+    issues: { 9: intro(9, "newbie") },
+    events: { 9: [{ id: 55, event: "closed", created_at: T0 }, { id: 77, event: "reopened", created_at: T1 }] },
+    triage,
+    comments,
+    govComments: [govComment(5, "maint", "/vouch reject")],
+  });
+  assert.equal(r.code, 0);
+  assert.deepEqual(short(r.writes), [
+    ["POST", "/repos/org/proj/issues/9/comments"],
+    ["PATCH", "/repos/org/proj/issues/9"],
+    ["POST", "/repos/org/gov/issues/100/comments"],
+    ["PATCH", "/repos/org/gov/issues/100"],
+  ]);
+  assert.equal(comments.filter((c) => c.body === "Rejected @newbie").length, 3);
 });

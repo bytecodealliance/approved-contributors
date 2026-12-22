@@ -54,9 +54,11 @@ repo; branch directly on it, no fork):
 1. `git fetch origin`, then
    `git worktree add ../contributor-permissions.worktrees/approved-contributors-vX_Y -b approved-contributors-vX_Y origin/main`.
 2. Create or update `.github/workflows/approved-contributors-triage.yml`
-   from `examples/triage.yml` at the tag, pinned to `@vX.Y`. Its message
-   inputs must match wasmtime's workflow (copy wasmtime's wording, not the
-   example's placeholders).
+   from `examples/triage.yml` at the tag, pinned to `@vX.Y`. Only the
+   `introduction-*` messages belong here, in wasmtime's voice rather than the
+   example's placeholders; `message` and `blocked-message` belong only in
+   wasmtime. `introduction-prefix`, `permissions-repo`, and the list paths
+   must match wasmtime's workflow.
 3. Commit (`approved-contributors vX.Y triage workflow`), and after approval
    push and open the PR:
    `gh pr create -R bytecodealliance/contributor-permissions --head approved-contributors-vX_Y --title "approved-contributors vX.Y" --body-file <body>`.

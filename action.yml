@@ -39,38 +39,48 @@ inputs:
     default: vouch-ignore
   message:
     description: >
-      Comment posted on each pull request before closing it. "{author}" is
+      Only used in protected repositories, where it is required. Comment
+      posted on each pull request before closing it. "{author}" is
       replaced with the PR author's login. Hard-wrapped lines within a
       paragraph are joined; separate paragraphs with a blank line.
-    required: true
+    required: false
+    default: ""
   blocked-message:
     description: >
-      Comment posted on each pull request from a blocked author before
-      closing it. "{author}" is replaced with the PR author's login. Required
-      when blocklist-path is set.
+      Only used in protected repositories, where it is required with
+      blocklist-path. Comment posted on each pull request from a blocked
+      author before closing it. "{author}" is replaced with the PR author's
+      login.
     required: false
     default: ""
   introduction-prefix:
     description: >
-      Title prefix of introduction issues, e.g. "Introduction:". When set,
-      each new introduction from an author who isn't approved gets a triage
-      issue in permissions-repo, and /vouch commands there or on the
-      introduction are carried out on it with a bot comment and close. Off
-      when empty.
+      Title prefix of introduction issues, e.g. "Introduction:". Off when
+      empty in a protected repository; required in permissions-repo. In a
+      protected repository, each new introduction from an author who isn't
+      approved gets a triage issue in permissions-repo, which is closed and
+      reopened along with the introduction, and /vouch comments on
+      introductions are forwarded there to be carried out.
     required: false
     default: ""
-  allowed-message:
+  introduction-allowed-message:
     description: >
-      Comment posted on an introduction before closing it for /vouch allow.
-      "{author}" is substituted as in message. Required with
-      introduction-prefix.
+      Only used in permissions-repo, where it is required. Comment posted on
+      an introduction before closing it for /vouch allow. "{author}" is
+      substituted as in message.
     required: false
     default: ""
-  rejected-message:
+  introduction-rejected-message:
     description: >
-      Comment posted on an introduction before closing it for /vouch reject.
-      "{author}" is substituted as in message. Required with
-      introduction-prefix.
+      Only used in permissions-repo, where it is required. Comment posted on
+      an introduction before closing it for /vouch reject.
+    required: false
+    default: ""
+  introduction-blocked-message:
+    description: >
+      Only used in permissions-repo, where it is required with
+      blocklist-path. Comment posted on an introduction before closing it
+      for /vouch block.
     required: false
     default: ""
   token:

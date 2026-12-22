@@ -262,35 +262,72 @@ async function onPullRequest(ctx, number, reopenedBy) {
   await enforce(ctx, await getPull(ctx, number), reopenedBy);
 }
 
+const DISPATCH_EVENT = "approved-contributors-vouch";
+
+async function getVouchComment(token, repoUrl, commentId) {
+  const res = await github(token, `${repoUrl}/issues/comments/${commentId}`, { allow404: true });
+  if (!res) return console.log(`Comment ${commentId} was deleted.`);
+  const c = await res.json();
+  if (parseVouch(c.body ?? "").length === 0) return console.log("Not a /vouch comment.");
+  const [, kind, number] = /\/(pull|issues)\/(\d+)#/.exec(c.html_url) ?? [];
+  if (!number) return console.log(`Ignoring ${c.html_url}: not a pull request or issue.`);
+  return { c, kind, number };
+}
+
+// In the permissions repo, only comments on triage issues count, and they act
+// on the introduction the triage issue tracks.
+async function onComment(ctx, commentId) {
+  if (!ctx.inPermsRepo) {
+    const got = await getVouchComment(ctx.token, ctx.repoUrl, commentId);
+    return got && applyVouch(ctx, got.c, got.kind, got.number);
+  }
+  const got = await getVouchComment(ctx.permsToken, ctx.permsRepoUrl, commentId);
+  if (!got) return;
+  const { c, kind, number } = got;
+  if (kind !== "issues") return console.log(`Ignoring ${c.html_url}: not a triage issue.`);
+  const triage = await (await github(ctx.permsToken, `${ctx.permsRepoUrl}/issues/${number}`)).json();
+  const target = parseTriageMarker(triage.body);
+  if (!target) return console.log(`Ignoring ${c.html_url}: not a triage issue.`);
+  setRepo(ctx, target.repo);
+  return applyVouch(ctx, c, "issues", String(target.number), { triage });
+}
+
+// A /vouch comment on an introduction in a protected repo, forwarded by that
+// repo's run. Only its repository and comment ID are taken from the payload.
+async function onForwarded(ctx, clientPayload) {
+  const { repository, comment_id: commentId } = clientPayload;
+  parsePair(repository ?? "", "client_payload.repository");
+  if (!/^\d+$/.test(String(commentId))) throw new Error(`client_payload.comment_id must be a number, got "${commentId}"`);
+  setRepo(ctx, repository);
+  const got = await getVouchComment(ctx.token, ctx.repoUrl, commentId);
+  if (!got) return;
+  if (got.kind !== "issues") return console.log(`Ignoring ${got.c.html_url}: not an introduction.`);
+  return applyVouch(ctx, got.c, got.kind, got.number, { forwarded: true });
+}
+
+// Hands a /vouch comment on an introduction to the permissions repo, whose
+// run carries it out.
+async function forward(ctx, c, issue) {
+  console.log(`${ctx.dryRun ? "Would forward" : "Forwarding"} ${c.html_url} to ${ctx.permsRepo}.`);
+  if (!ctx.dryRun) {
+    await github(ctx.permsToken, `${ctx.permsRepoUrl}/dispatches`, {
+      method: "POST",
+      body: { event_type: DISPATCH_EVENT, client_payload: { repository: ctx.repo, comment_id: c.id } },
+    });
+  }
+  audit(ctx, "forward", { issue: issueUrl(ctx, issue.number), via: c.html_url, to: ctx.permsRepo });
+}
+
 // Applies each /vouch line of a comment, in order, to the author of the PR or
 // issue. "allow" adds them to the allowlist, "revoke" and "reject" remove
 // them, "block" adds them to the blocklist, and "ignore" labels the PR (or
 // introduction) so it is never closed. While an author is blocked, allow,
 // revoke, and reject are ignored. Once the lists are updated, the last
 // command settles the PR or introduction; other issues only get list
-// changes. In the permissions repo, comments on a triage issue act on the
-// introduction it tracks.
-async function onComment(ctx, commentId) {
-  const [listToken, commentRepoUrl] = ctx.inPermsRepo ? [ctx.permsToken, ctx.permsRepoUrl] : [ctx.token, ctx.repoUrl];
-  const res = await github(listToken, `${commentRepoUrl}/issues/comments/${commentId}`, { allow404: true });
-  if (!res) return console.log(`Comment ${commentId} was deleted.`);
-  const c = await res.json();
-  const parsed = parseVouch(c.body ?? "");
-  if (parsed.length === 0) return console.log("Not a /vouch comment.");
-  let [, kind, number] = /\/(pull|issues)\/(\d+)#/.exec(c.html_url) ?? [];
-  if (!number) return console.log(`Ignoring ${c.html_url}: not a pull request or issue.`);
-
-  let triage = null;
-  if (ctx.inPermsRepo) {
-    if (kind !== "issues") return console.log(`Ignoring ${c.html_url}: not a triage issue.`);
-    triage = await (await github(ctx.permsToken, `${ctx.permsRepoUrl}/issues/${number}`)).json();
-    const target = parseTriageMarker(triage.body);
-    if (!target) return console.log(`Ignoring ${c.html_url}: not a triage issue.`);
-    setRepo(ctx, target.repo);
-    number = String(target.number);
-  }
-
-  const commands = parsed.filter((command) => {
+// changes. Introductions are only settled from the permissions repo; a
+// protected repo forwards commands on them there.
+async function applyVouch(ctx, c, kind, number, { triage = null, forwarded = false } = {}) {
+  const commands = parseVouch(c.body ?? "").filter((command) => {
     const error = commandError(ctx, kind, command);
     if (error) console.log(`Ignoring "/vouch ${command}" in ${c.html_url}: ${error}.`);
     return !error;
@@ -299,11 +336,14 @@ async function onComment(ctx, commentId) {
   const error = await commentError(ctx, c);
   if (error) return console.log(`Ignoring ${c.html_url}: ${error}.`);
 
-  await loadLists(ctx);
-
   const pr = kind === "pull" ? await getPull(ctx, number) : null;
   const issue = pr ? null : await getIssue(ctx, number);
   const intro = issue !== null && isIntroduction(ctx, issue);
+  if (forwarded && !intro) return console.log(`Ignoring ${c.html_url}: not an introduction.`);
+  if (intro && !ctx.inPermsRepo) return forward(ctx, c, issue);
+
+  await loadLists(ctx);
+
   const target = pr ?? issue;
   const author = target.user.login;
   const url = pr ? prUrl(ctx, number) : issueUrl(ctx, number);
@@ -398,22 +438,28 @@ async function settleIntroduction(ctx, issue, settle, c, triage) {
   const url = issueUrl(ctx, issue.number);
   const author = issue.user.login;
   const outcome = {
-    allow: [ctx.allowedMessage, "completed", "allowed"],
-    revoke: [ctx.rejectedMessage, "not_planned", "rejected"],
-    reject: [ctx.rejectedMessage, "not_planned", "rejected"],
-    block: [ctx.blockedMessage, "not_planned", "blocked"],
+    allow: [ctx.introAllowedMessage, "completed", "allowed"],
+    revoke: [ctx.introRejectedMessage, "not_planned", "rejected"],
+    reject: [ctx.introRejectedMessage, "not_planned", "rejected"],
+    block: [ctx.introBlockedMessage, "not_planned", "blocked"],
   }[settle];
   if (outcome && issue.state === "open") {
     const [template, stateReason, reason] = outcome;
+    const body = renderMessage(template, author);
     console.log(`${ctx.dryRun ? "Would close" : "Closing"} introduction #${issue.number}: ${reason}.`);
-    if (ctx.dryRun) {
+    const earlier = await earlierPost(ctx, issue.number, body);
+    if (earlier) {
+      console.log(`Not posting the message again: ${earlier.html_url} already has it.`);
+    } else if (ctx.dryRun) {
       audit(ctx, "comment", { issue: url, author });
     } else {
       const res = await github(ctx.token, `${ctx.repoUrl}/issues/${issue.number}/comments`, {
         method: "POST",
-        body: { body: renderMessage(template, author) },
+        body: { body },
       });
       audit(ctx, "comment", { issue: url, author, url: (await res.json()).html_url });
+    }
+    if (!ctx.dryRun) {
       await github(ctx.token, `${ctx.repoUrl}/issues/${issue.number}`, {
         method: "PATCH",
         body: { state: "closed", state_reason: stateReason },
@@ -423,7 +469,7 @@ async function settleIntroduction(ctx, issue, settle, c, triage) {
   }
   triage ??= await findTriage(ctx, issue.number);
   if (triage?.state === "open") {
-    await closeTriage(ctx, triage, `\`/vouch ${settle}\` for ${author} by ${c.user.login}, carried out on ${url}.\n\nVia: ${c.html_url}`);
+    await setTriageState(ctx, triage, "closed", `\`/vouch ${settle}\` for ${author} by ${c.user.login}, carried out on ${url}.\n\nVia: ${c.html_url}`);
   }
 }
 
@@ -440,20 +486,29 @@ function setRepo(ctx, repo) {
   ctx.repoUrl = `${ctx.apiUrl}/repos/${repo}`;
 }
 
-// The open triage issue in the permissions repo for introduction `number`.
-async function findTriage(ctx, number) {
-  const issues = await paginate(ctx.permsToken, `${ctx.permsRepoUrl}/issues?state=open&per_page=100`);
-  return (
-    issues.find((i) => {
+// The triage issue in the permissions repo for introduction `number`: the
+// open one, or with `any`, the most recently updated one in any state.
+async function findTriage(ctx, number, { any = false } = {}) {
+  const query = any ? "state=all&sort=updated&direction=desc" : "state=open";
+  let url = `${ctx.permsRepoUrl}/issues?${query}&per_page=100`;
+  while (url) {
+    const res = await github(ctx.permsToken, url);
+    const found = (await res.json()).find((i) => {
       const m = !i.pull_request && parseTriageMarker(i.body);
       return m && m.repo.toLowerCase() === ctx.repo.toLowerCase() && m.number === Number(number);
-    }) ?? null
-  );
+    });
+    if (found) return found;
+    url = nextLink(res.headers.get("link"));
+  }
+  return null;
 }
 
-async function closeTriage(ctx, triage, note) {
+// Comments `note` on a triage issue, then closes or reopens it.
+async function setTriageState(ctx, triage, state, note) {
   const url = `${ctx.serverUrl}/${ctx.permsRepo}/issues/${triage.number}`;
-  console.log(`${ctx.dryRun ? "Would close" : "Closing"} triage issue ${url}.`);
+  const close = state === "closed";
+  const verb = close ? "close" : "reopen";
+  console.log(`${ctx.dryRun ? `Would ${verb}` : close ? "Closing" : "Reopening"} triage issue ${url}.`);
   if (!ctx.dryRun) {
     await github(ctx.permsToken, `${ctx.permsRepoUrl}/issues/${triage.number}/comments`, {
       method: "POST",
@@ -461,10 +516,29 @@ async function closeTriage(ctx, triage, note) {
     });
     await github(ctx.permsToken, `${ctx.permsRepoUrl}/issues/${triage.number}`, {
       method: "PATCH",
-      body: { state: "closed", state_reason: "completed" },
+      body: close ? { state, state_reason: "completed" } : { state },
     });
   }
-  audit(ctx, "close-triage", { triage: url });
+  audit(ctx, `${verb}-triage`, { triage: url });
+}
+
+// Link to, and actor of, the latest `kind` event on issue `number`. The
+// events API can lag the webhook; then only the issue is linked.
+async function lastEvent(ctx, number, kind) {
+  const events = await paginate(ctx.token, `${ctx.repoUrl}/issues/${number}/events?per_page=100`);
+  const e = events.findLast((x) => x.event === kind);
+  return e
+    ? { url: `${issueUrl(ctx, number)}#event-${e.id}`, actor: e.actor?.login, at: e.created_at }
+    : { url: issueUrl(ctx, number) };
+}
+
+// A bot comment on issue `number` with exactly `body`, since it was last
+// reopened: left by an earlier run that failed before closing the issue.
+async function earlierPost(ctx, number, body) {
+  const { at } = await lastEvent(ctx, number, "reopened");
+  const comments = await paginate(ctx.token, `${ctx.repoUrl}/issues/${number}/comments?per_page=100`);
+  const norm = (text) => (text ?? "").replace(/\r\n/g, "\n").trim();
+  return comments.find((c) => c.user?.type === "Bot" && norm(c.body) === norm(body) && (!at || c.created_at > at)) ?? null;
 }
 
 function triageBody(ctx, issue) {
@@ -525,9 +599,9 @@ async function onIssueOpened(ctx, number) {
   audit(ctx, "open-triage", details);
 }
 
-// Closes the triage issue of an introduction closed by a person. Bots close
-// introductions only when carrying out a /vouch, which closes the triage
-// issue itself.
+// Closes the triage issue of an introduction closed by a person, citing the
+// close. Bots close introductions only when carrying out a /vouch, which
+// closes the triage issue itself.
 async function onIssueClosed(ctx, number) {
   const issue = await getIssue(ctx, number);
   if (!isIntroduction(ctx, issue)) return console.log(`#${number} is not an introduction.`);
@@ -535,8 +609,25 @@ async function onIssueClosed(ctx, number) {
   if (issue.closed_by?.type === "Bot") return console.log(`#${number} was closed by a bot.`);
   const triage = await findTriage(ctx, number);
   if (!triage) return console.log(`#${number} has no open triage issue.`);
-  const by = issue.closed_by?.login ? ` by ${issue.closed_by.login}` : "";
-  await closeTriage(ctx, triage, `${issueUrl(ctx, number)} was closed${by}.`);
+  const event = await lastEvent(ctx, number, "closed");
+  const by = event.actor ?? issue.closed_by?.login;
+  const as = issue.state_reason ? ` as ${issue.state_reason.replace("_", " ")}` : "";
+  await setTriageState(ctx, triage, "closed", `${ctx.repo}#${number} was closed${by ? ` by ${by}` : ""}${as}: ${event.url}`);
+}
+
+// Reopens the latest triage issue of a reopened introduction, citing the
+// reopen, so it is pending again. An introduction without one gets a new one,
+// as if just opened.
+async function onIssueReopened(ctx, number) {
+  const issue = await getIssue(ctx, number);
+  if (!isIntroduction(ctx, issue)) return console.log(`#${number} is not an introduction.`);
+  if (issue.state !== "open") return console.log(`#${number} is closed again.`);
+  const triage = await findTriage(ctx, number, { any: true });
+  if (!triage) return onIssueOpened(ctx, number);
+  if (triage.state === "open") return console.log(`#${number} already has an open triage issue.`);
+  const event = await lastEvent(ctx, number, "reopened");
+  const by = event.actor ? ` by ${event.actor}` : "";
+  await setTriageState(ctx, triage, "open", `${ctx.repo}#${number} was reopened${by}: ${event.url}`);
 }
 
 async function reopen(ctx, number, via) {
@@ -555,19 +646,24 @@ async function reopen(ctx, number, via) {
   }
 }
 
-// Only the event name, action, PR, issue, or comment number, and reopen
-// sender are taken from the payload; everything else is re-read from the API.
+// Only the event name, action, PR, issue, or comment number, reopen sender,
+// and a forwarded comment's repository are taken from the payload;
+// everything else is re-read from the API.
 async function dispatch(ctx) {
   const event = process.env.GITHUB_EVENT_NAME;
   const payload = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
   if (ctx.inPermsRepo) {
     if (event === "issue_comment" && payload.action === "created") return onComment(ctx, payload.comment.id);
+    if (event === "repository_dispatch" && payload.action === DISPATCH_EVENT) {
+      return onForwarded(ctx, payload.client_payload ?? {});
+    }
     return console.log(`Nothing to do for ${event}.${payload.action} in ${ctx.permsRepo}.`);
   }
   if (event === "issues") {
     if (!ctx.introPrefix) return console.log("introduction-prefix is not set.");
     if (payload.action === "opened") return onIssueOpened(ctx, payload.issue.number);
     if (payload.action === "closed") return onIssueClosed(ctx, payload.issue.number);
+    if (payload.action === "reopened") return onIssueReopened(ctx, payload.issue.number);
     return console.log(`Nothing to do for issues.${payload.action}.`);
   }
   if (event === "pull_request_target") {
@@ -584,6 +680,12 @@ async function dispatch(ctx) {
   throw new Error(`Unsupported event "${event}": use pull_request_target, issue_comment, and issues`);
 }
 
+function warnUnused(names, why) {
+  for (const name of names) {
+    if (input(name)) console.log(`::warning::Input ${name} is ignored: ${why}.`);
+  }
+}
+
 async function run() {
   const apiUrl = process.env.GITHUB_API_URL ?? "https://api.github.com";
   const token = input("token", { required: true });
@@ -598,7 +700,6 @@ async function run() {
     repoUrl: `${apiUrl}/repos/${process.env.GITHUB_REPOSITORY}`,
     dryRun: dryRun === "true",
     token,
-    message: input("message", { required: true }),
     permsRepo: input("permissions-repo", { required: true }),
     permsRef: input("permissions-ref"),
     permsToken: input("permissions-token") || token,
@@ -611,14 +712,24 @@ async function run() {
     closed: [],
   };
   try {
-    if (ctx.blockPath) ctx.blockedMessage = input("blocked-message", { required: true });
-    if (ctx.introPrefix) {
-      ctx.allowedMessage = input("allowed-message", { required: true });
-      ctx.rejectedMessage = input("rejected-message", { required: true });
-    }
     parsePair(ctx.permsRepo, "permissions-repo");
     ctx.permsRepoUrl = `${apiUrl}/repos/${ctx.permsRepo}`;
     ctx.inPermsRepo = ctx.repo.toLowerCase() === ctx.permsRepo.toLowerCase();
+    // Each message is used in only one of the two places the action runs.
+    if (ctx.inPermsRepo) {
+      if (!ctx.introPrefix) throw new Error("introduction-prefix is required when running in permissions-repo");
+      ctx.introAllowedMessage = input("introduction-allowed-message", { required: true });
+      ctx.introRejectedMessage = input("introduction-rejected-message", { required: true });
+      if (ctx.blockPath) ctx.introBlockedMessage = input("introduction-blocked-message", { required: true });
+      warnUnused(["message", "blocked-message"], `only used outside ${ctx.permsRepo}`);
+    } else {
+      ctx.message = input("message", { required: true });
+      if (ctx.blockPath) ctx.blockedMessage = input("blocked-message", { required: true });
+      warnUnused(
+        ["introduction-allowed-message", "introduction-rejected-message", "introduction-blocked-message"],
+        `only used in ${ctx.permsRepo}`,
+      );
+    }
     await dispatch(ctx);
     setOutput("closed", JSON.stringify(ctx.closed));
   } finally {

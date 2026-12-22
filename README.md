@@ -17,8 +17,9 @@ The action runs on two events:
   maintainers never need to be listed.
 - `issue_comment` (`created`): acts on `/vouch` commands on pull requests
   and issues (see below).
-- `issues` (`opened`, `closed`): with `introduction-prefix` set, opens and
-  closes triage issues for introductions (see [Introductions](#introductions)).
+- `issues` (`opened`, `closed`, `reopened`): with `introduction-prefix` set,
+  opens, closes, and reopens triage issues for introductions (see
+  [Introductions](#introductions)).
 
 Pull requests that were already open when the action was enabled are left
 alone, unless they are reopened.
@@ -32,8 +33,9 @@ with write access are exempt from the blocklist too.
 write token, even for PRs from forks, and without waiting for a maintainer to
 approve a first-time contributor's run. That is only safe because the action
 never checks out or runs code from the PR. Of the event payload it reads only
-the event name and action, the PR or comment number, and the sender of a
-`reopened` event; everything else is re-read from the API. Don't add a
+the event name and action, the PR, issue, or comment number, the sender of a
+`reopened` event, and (in `permissions-repo`) the repository and comment ID
+of a forwarded comment; everything else is re-read from the API. Don't add a
 checkout step to this workflow.
 
 ## Vouching
@@ -45,7 +47,7 @@ applies to the author of that PR or issue:
 | Comment                                 | Effect |
 |-----------------------------------------|--------|
 | `/vouch allow` or just `/vouch`         | Add the PR author to the allowlist, and reopen the PR if it is closed and not merged. |
-| `/vouch reject`                         | Like `revoke`. On an introduction, also posts `rejected-message` and closes it (see [Introductions](#introductions)). |
+| `/vouch reject`                         | Like `revoke`. On an introduction, also posts `introduction-rejected-message` and closes it (see [Introductions](#introductions)). |
 | `/vouch revoke`                         | Remove the PR author from the allowlist, and close this PR if it is open. Their other open PRs are not affected. |
 | `/vouch block`                          | Add the PR author to the blocklist (requires `blocklist-path`), and close this PR with `blocked-message` if it is open. Their other open PRs are not affected. |
 | `/vouch ignore`                         | Add `ignore-label` (default `vouch-ignore`) to the PR. The action never closes a PR carrying that label. The author is not added to the allowlist, and their other PRs are unaffected. Does not reopen the PR. |
@@ -111,35 +113,62 @@ opened by an author who isn't approved and has no write access, the bot opens
 a triage issue in `permissions-repo` quoting the introduction's original
 body. Open triage issues are the queue of pending introductions.
 
-Maintainers decide by commenting `/vouch` commands on the triage issue. A
-workflow in `permissions-repo` (copy
-[`examples/triage.yml`](examples/triage.yml)) applies them to the lists and
-carries the decision out on the introduction, as the bot:
+Decisions on introductions are always carried out by a second workflow in
+`permissions-repo` (copy [`examples/triage.yml`](examples/triage.yml)). It
+applies `/vouch` commands to the lists and carries the decision out on the
+introduction, as the bot:
 
 | Command              | On the introduction |
 |----------------------|---------------------|
-| `/vouch allow`, `/vouch` | Post `allowed-message`, close as completed. |
-| `/vouch reject` (or `revoke`) | Post `rejected-message`, close as not planned. |
-| `/vouch block`       | Post `blocked-message`, close as not planned. |
+| `/vouch allow`, `/vouch` | Post `introduction-allowed-message`, close as completed. |
+| `/vouch reject` (or `revoke`) | Post `introduction-rejected-message`, close as not planned. |
+| `/vouch block`       | Post `introduction-blocked-message`, close as not planned. |
 | `/vouch ignore`      | Add `ignore-label`, no comment, leave open. |
 
+Maintainers can comment the commands in either place:
+
+- On the triage issue, so the decision isn't publicly attributed to them.
+  Because the triage issue links the introduction, its timeline shows a
+  cross-reference to people who can read `permissions-repo`, and nobody
+  else. List commits made from a triage issue add `For: <introduction link>`
+  to the body, so they are cross-referenced too.
+- On the introduction itself, attributed to them publicly. The protected
+  repository's run checks the commenter has write access, then forwards the
+  comment's ID to `permissions-repo` with a `repository_dispatch` event
+  (`approved-contributors-vouch`), and the run there carries it out. It
+  changes nothing itself.
+
 The last command in the comment decides; the triage issue is then closed with
-a note of who decided. Only writers to the introduction's repository can
-decide. Because the triage issue links the introduction, its timeline shows a
-cross-reference to people who can read `permissions-repo`, and nobody else.
-List commits made from a triage issue add `For: <introduction link>` to the
-body, so they are cross-referenced too.
+a note of who decided. If a run fails after posting the message but before
+closing the introduction, a rerun closes it without posting the message
+again; deciding again after the introduction is reopened posts it anew. Only writers to the introduction's repository can
+decide.
 
-The same commands work as a comment on the introduction itself, for
-maintainers who want the decision publicly attributed to them; that also
-closes the triage issue. If someone closes the introduction by hand, its
-triage issue is closed too.
+The triage issue follows the introduction's state. If a person closes the
+introduction, its triage issue is closed with a comment linking the close
+event, who closed it, and why. If the introduction is reopened, its latest
+triage issue is reopened with a comment linking the reopen event, so it is
+pending again; an introduction without one gets a new one, as if just
+opened. The protected repository's workflow can skip other issues without
+spending a runner by checking the title in its `if:`, as in
+[`examples/approved-contributors.yml`](examples/approved-contributors.yml);
+keep that prefix in sync with `introduction-prefix`.
 
-Keep the inputs of both workflows in sync. The token used in
-`permissions-repo` must be able to comment on, label, and close issues in
-every protected repository, and read collaborator permissions there; the
-`permissions-token` in the protected repositories must be able to open,
-comment on, and close issues in `permissions-repo`.
+Each message is used in only one of the two workflows, and the action warns
+about any message set in the other:
+
+| Workflow | Messages |
+|---|---|
+| Protected repository | `message`, `blocked-message` (pull requests) |
+| `permissions-repo` | `introduction-allowed-message`, `introduction-rejected-message`, `introduction-blocked-message` |
+
+Both need the same `introduction-prefix`, `permissions-repo`, and list
+paths. The token used in `permissions-repo` must be able to comment on,
+label, and close issues in every protected repository, and read collaborator
+permissions there. The `permissions-token` in the protected repositories
+must be able to open, comment on, and close issues in `permissions-repo`,
+and to send it `repository_dispatch` events, which needs contents write
+access.
 
 ## List format
 
@@ -168,11 +197,12 @@ into `.github/workflows/`. If your organization restricts
 | `allowlist-path`    | yes      | Path to the allowlist within `permissions-repo`. |
 | `blocklist-path`    | no       | Path to the blocklist within `permissions-repo`. The blocklist is off when empty. |
 | `ignore-label`      | no       | Label added by `/vouch ignore`. Defaults to `vouch-ignore`. |
-| `message`           | yes      | Comment posted before closing. `{author}` is replaced with the PR author's login. Hard-wrapped lines in a paragraph are joined, so wrap freely and separate paragraphs with a blank line. |
-| `blocked-message`   | if `blocklist-path` | Comment posted before closing a blocked author's PR. `{author}` is substituted as in `message`. |
-| `introduction-prefix` | no     | Title prefix of introduction issues. Enables [Introductions](#introductions). Off when empty. |
-| `allowed-message`   | with `introduction-prefix` | Comment posted on an introduction for `/vouch allow`. `{author}` is substituted. |
-| `rejected-message`  | with `introduction-prefix` | Comment posted on an introduction for `/vouch reject`. `{author}` is substituted. |
+| `message`           | outside `permissions-repo` | Comment posted before closing a PR. `{author}` is replaced with the PR author's login. Hard-wrapped lines in a paragraph are joined, so wrap freely and separate paragraphs with a blank line. |
+| `blocked-message`   | outside `permissions-repo`, with `blocklist-path` | Comment posted before closing a blocked author's PR. `{author}` is substituted as in `message`. |
+| `introduction-prefix` | in `permissions-repo` | Title prefix of introduction issues. Enables [Introductions](#introductions). Off when empty. |
+| `introduction-allowed-message` | in `permissions-repo` | Comment posted on an introduction for `/vouch allow`. `{author}` is substituted. |
+| `introduction-rejected-message` | in `permissions-repo` | Comment posted on an introduction for `/vouch reject`. `{author}` is substituted. |
+| `introduction-blocked-message` | in `permissions-repo`, with `blocklist-path` | Comment posted on an introduction for `/vouch block`. `{author}` is substituted. |
 | `token`             | no       | Token used to comment on, label, close, and reopen PRs. Defaults to `github.token`. |
 | `dry-run`           | no       | `true` to change nothing (no comments, closes, reopens, labels, or list commits) and only print the audit log of what would be done. Defaults to `false`. |
 
@@ -190,7 +220,8 @@ Audit log: 2 action(s) taken.
 
 Other actions are `comment` and `close` (with `reason` `not-approved` or
 `blocked`, or for introductions `allowed`, `rejected`, or `blocked`), `label`
-for `/vouch ignore`, and `open-triage` and `close-triage`. For a `commit`, `pr` is the PR
+for `/vouch ignore`, `open-triage`, `close-triage`, and `reopen-triage`, and `forward` for a
+comment on an introduction handed to `permissions-repo`. For a `commit`, `pr` is the PR
 carrying the `/vouch` comment, or `issue` the issue.
 
 With `dry-run: true`, the header reads `Audit log (dry run): N action(s)
